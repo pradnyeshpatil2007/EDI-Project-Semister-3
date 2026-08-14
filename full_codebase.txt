@@ -1,0 +1,2140 @@
+
+============================================================
+FILE: backend/app\main.py
+============================================================
+
+"""
+backend/app/main.py
+
+FastAPI entry point. Registers CORS (frontend_origin from config), mounts both
+routers, and does nothing else — all real logic lives in api/, agents/, core/, tools/.
+"""
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api.routes_course import router as course_router
+from app.api.routes_quiz import router as quiz_router
+from app.core.config import get_settings
+
+settings = get_settings()
+
+app = FastAPI(title="Autonomous Micro-Curriculum Architect")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[settings.frontend_origin],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(course_router)
+app.include_router(quiz_router)
+
+
+@app.get("/health")
+async def health_check() -> dict[str, str]:
+    return {"status": "ok"}
+
+============================================================
+FILE: backend/app\__init__.py
+============================================================
+
+
+
+============================================================
+FILE: backend/app\agents\agent_fact_checker.py
+============================================================
+
+"""
+backend/app/agents/agent_fact_checker.py
+
+Agent 5 — Fact Checker & Math Verifier, dual mode:
+  Mode A: pre-delivery content audit (Step 4.5) — semantic truncation + contradiction check.
+  Mode B: thin pass-through to tools/sympy_verifier.py (Step 4.7) — kept as a named
+          agent entrypoint so workflow.py's graph diagram matches the blueprint's
+          Section 3 diagram exactly (one agent, two graph nodes).
+"""
+
+from app.schemas.course_schemas import (
+    AuditVerdict,
+    ContentAuditResult,
+    LessonContent,
+    MathVerificationRequest,
+    MathVerificationResult,
+    ResourcePayload,
+)
+from app.tools.sympy_verifier import verify_math
+
+
+async def audit_content(lesson: LessonContent, sources: list[ResourcePayload]) -> ContentAuditResult:
+    """
+    Mode A. Truncates `sources` via cosine similarity against lesson.markdown_body
+    to stay within the Gemini RPM budget (settings.gemini_rpm_limit), then asks the
+    LLM to flag/correct any contradiction between the synthesized lesson and the
+    truncated source excerpts.
+
+    Inputs:  lesson, sources (raw material Agent 3 was given).
+    Outputs: ContentAuditResult — verdict is PASS / CORRECTED / FLAGGED.
+    """
+    truncated_sources = _truncate_by_similarity(lesson.markdown_body, sources)
+    # TODO: prompt Gemini: "does this lesson contradict these sources?" -> corrections list
+    similarity_score = _cosine_similarity(lesson.markdown_body, truncated_sources)
+
+    raise NotImplementedError
+
+
+def _truncate_by_similarity(lesson_text: str, sources: list[ResourcePayload]) -> list[str]:
+    """Embeds lesson_text + each source, keeps only the highest-similarity excerpts
+    so the audit prompt stays small (RPM budget control)."""
+    raise NotImplementedError
+
+
+def _cosine_similarity(lesson_text: str, truncated_sources: list[str]) -> float:
+    raise NotImplementedError
+
+
+async def audit_math(request: MathVerificationRequest) -> MathVerificationResult:
+    """
+    Mode B. Deliberately thin — the real sandboxing logic lives in
+    tools/sympy_verifier.py so it can be unit-tested and subprocess-isolated
+    independent of any agent framework concerns.
+    """
+    return await verify_math(request)  # NOTE: adjust to sync/async to match verify_math's real signature
+
+============================================================
+FILE: backend/app\agents\agent_hunter.py
+============================================================
+
+"""
+backend/app/agents/agent_hunter.py
+
+Agent 2 — Resource Hunter. Parallel-fans-out across every CourseNode to pull raw
+source material via youtube_tool.py and web_search_tool.py, respecting each tool's
+own concurrency/circuit-breaker limits internally.
+"""
+
+import asyncio
+
+from app.schemas.course_schemas import CourseGraph, ResourcePayload
+from app.tools.web_search_tool import hunt_resource
+from app.tools.youtube_tool import fetch_transcript
+
+
+async def hunt_all_resources(graph: CourseGraph) -> dict[str, ResourcePayload]:
+    """
+    Fans out one hunt task per CourseNode (both a web search and a YouTube lookup),
+    gathers everything, and returns it keyed by resource_id for the merge_resources
+    reducer.
+
+    Inputs:  graph (post CPM pruning + PCE bridging).
+    Outputs: dict[str(resource_id), ResourcePayload] — the exact shape
+             CourseGraphState.resources expects.
+    """
+    tasks = []
+    for node in graph.nodes:
+        # TODO: tasks.append(hunt_resource(query=node.title, node_id=node.node_id))
+        # TODO: tasks.append(fetch_transcript(video_id=..., node_id=node.node_id))
+        pass
+
+    results: list[ResourcePayload] = await asyncio.gather(*tasks, return_exceptions=False)
+    return {str(payload.resource_id): payload for payload in results}
+
+============================================================
+FILE: backend/app\agents\agent_personalizer.py
+============================================================
+
+"""
+backend/app/agents/agent_personalizer.py
+
+Agent 3 — Personalizer. Only runs when a node transitions LOCKED -> user opens it
+(lazy loading, per Step 4.4). Also handles the Step 4.6 highlight-rephrase loop and
+regenerates content when the local depth slider changes.
+"""
+
+from uuid import UUID
+
+from app.schemas.course_schemas import (
+    DepthLevel,
+    LessonContent,
+    RephraseRequest,
+    ResourcePayload,
+    UserProfile,
+    VisualSpec,
+)
+from app.tools.sanitizer import sanitize_visual
+
+
+async def generate_lesson(
+    node_id: UUID,
+    sources: list[ResourcePayload],
+    profile: UserProfile,
+    depth: DepthLevel = DepthLevel.STANDARD,
+) -> LessonContent:
+    """
+    Inputs:  node_id, raw sources harvested by Agent 2, the student's UserProfile
+             (for analogy selection), and the requested DepthLevel.
+    Outputs: LessonContent with markdown_body + a list of *sanitized* VisualSpecs
+             (every visual passes through tools/sanitizer.py before being attached).
+    """
+    # TODO: prompt Gemini with sources + profile.interests_and_analogies + depth
+    #       to produce markdown_body and raw visual blocks (mermaid/plotly/svg)
+    raw_visuals: list[VisualSpec] = []  # TODO: parse LLM output into VisualSpec objects
+    clean_visuals = [sanitize_visual(v) for v in raw_visuals]
+
+    return LessonContent(
+        node_id=node_id,
+        depth_level=depth,
+        markdown_body="",  # TODO
+        visuals=clean_visuals,
+        source_resource_ids=[s.resource_id for s in sources],
+    )
+
+
+async def regenerate_at_depth(existing: LessonContent, new_depth: DepthLevel) -> LessonContent:
+    """Step 4.6 local depth slider handler — re-renders explanation density without
+    re-hunting resources."""
+    raise NotImplementedError
+
+
+async def rephrase_section(existing: LessonContent, request: RephraseRequest) -> LessonContent:
+    """Step 4.6 highlight-rephrase handler — regenerates just the highlighted
+    section using an alternative analogy from profile.interests_and_analogies."""
+    raise NotImplementedError
+
+============================================================
+FILE: backend/app\agents\agent_quiz.py
+============================================================
+
+"""
+backend/app/agents/agent_quiz.py
+
+Agent 4 — Assessment Generator / Evaluator. Two responsibilities: (1) generate the
+hybrid quiz gate with AHDP decoy hint probing, (2) grade submissions, deferring any
+math-equivalence checks to Agent 5 Mode B via tools/sympy_verifier.py.
+"""
+
+import random
+from uuid import UUID
+
+from app.core.config import get_settings
+from app.schemas.course_schemas import (
+    HintKind,
+    HintTier,
+    LessonContent,
+    MathVerificationRequest,
+    NodeStatus,
+    QuizPackage,
+    QuizResult,
+    QuizSubmission,
+)
+from app.tools.sympy_verifier import verify_math
+
+
+async def generate_quiz(lesson: LessonContent) -> QuizPackage:
+    """
+    Inputs:  lesson (the just-audited LessonContent for this node).
+    Outputs: QuizPackage with exactly 3 MCQs + 1 subjective question, hints built
+             with a ~70/30 real/decoy split per settings.ahdp_decoy_ratio.
+    """
+    settings = get_settings()
+    # TODO: prompt Gemini for 3 MCQs + 1 subjective question grounded in lesson.markdown_body
+    hints = _build_ahdp_hints(decoy_ratio=settings.ahdp_decoy_ratio)
+    raise NotImplementedError
+
+
+def _build_ahdp_hints(decoy_ratio: float, count: int = 4) -> list[HintTier]:
+    """Builds a progressive hint ladder where roughly `decoy_ratio` of tiers are
+    HintKind.DECOY, randomly interleaved so position doesn't leak which is which."""
+    # TODO: for i in range(count): kind = DECOY if random.random() < decoy_ratio else REAL
+    raise NotImplementedError
+
+
+async def grade_submission(package: QuizPackage, submission: QuizSubmission) -> QuizResult:
+    """
+    Inputs:  the original QuizPackage (for answer keys) + the student's QuizSubmission.
+    Outputs: QuizResult with score_percent + passed, BEFORE state_manager branching
+             (this function does not mutate NodeStatus itself — it only reports the
+             score; state_manager.apply_quiz_result() owns the transition).
+    """
+    mcq_score = _grade_mcqs(package, submission)
+    subjective_score = await _grade_subjective(package.subjective, submission.subjective_answer_text)
+
+    score_percent = _weighted_total(mcq_score, subjective_score)
+    settings = get_settings()
+    return QuizResult(
+        quiz_id=package.quiz_id,
+        node_id=package.node_id,
+        score_percent=score_percent,
+        passed=score_percent >= settings.quiz_pass_threshold_percent,
+        resulting_node_status=NodeStatus.ASSESSMENT,  # placeholder; state_manager overwrites
+    )
+
+
+def _grade_mcqs(package: QuizPackage, submission: QuizSubmission) -> float:
+    """Straightforward index comparison against MCQQuestion.correct_option_index."""
+    raise NotImplementedError
+
+
+async def _grade_subjective(question, answer_text: str) -> float:
+    """
+    If question.expected_expression is set, extracts the student's final expression
+    from answer_text and calls tools/sympy_verifier.verify_math(); otherwise falls
+    back to an LLM rubric-based grading pass.
+    """
+    raise NotImplementedError
+
+
+def _weighted_total(mcq_score: float, subjective_score: float) -> float:
+    """TODO: decide the MCQ vs subjective weighting (e.g. 60/40) and combine."""
+    raise NotImplementedError
+
+============================================================
+FILE: backend/app\agents\agent_syllabus.py
+============================================================
+
+"""
+backend/app/agents/agent_syllabus.py
+
+Agent 1 — Syllabus Architect. Owns DAG generation and CPM (Critical Path Method)
+pruning. Also the agent responsible for authoring remediation sub-nodes when
+state_manager.inject_remediation_node() needs new content, not just a graph slot.
+"""
+
+from app.core.pce_calculator import compute_pce_for_graph, inject_bridge_nodes
+from app.schemas.course_schemas import CourseGraph, CourseNode, UserProfile
+
+
+async def generate_syllabus(topic: str, profile: UserProfile, time_budget_minutes: int) -> CourseGraph:
+    """
+    Full Step 4.2 pipeline: LLM decomposition -> CPM pruning -> PCE bridging.
+
+    Inputs:  topic, profile (for grade-level/pacing calibration), time_budget_minutes.
+    Outputs: a CourseGraph ready to be handed to agent_hunter.py (Agent 2).
+    """
+    # TODO: prompt Gemini for atomic prerequisite nodes given topic + profile
+    # TODO: raw_graph = CourseGraph(topic=topic, grade_level=profile.academic_status_and_age, ...)
+    raw_graph = await _decompose_topic(topic, profile)
+
+    pruned_graph = _apply_cpm_pruning(raw_graph, time_budget_minutes)
+
+    scores = compute_pce_for_graph(pruned_graph)
+    final_graph = inject_bridge_nodes(pruned_graph, scores)
+    return final_graph
+
+
+async def _decompose_topic(topic: str, profile: UserProfile) -> CourseGraph:
+    """LLM call: topic string -> raw list[CourseNode] with prerequisite_ids wired."""
+    raise NotImplementedError
+
+
+def _apply_cpm_pruning(graph: CourseGraph, time_budget_minutes: int) -> CourseGraph:
+    """
+    Critical Path Method pruning: computes the longest path (by estimated_minutes)
+    through the DAG, and if it exceeds time_budget_minutes, removes optional
+    enrichment nodes (leaf nodes with is_bridge_node=False and no downstream
+    dependents) until the graph fits the Minimal Viable Learning Path.
+    """
+    raise NotImplementedError
+
+
+async def author_remediation_node(failed_node: CourseNode) -> CourseNode:
+    """
+    Called from state_manager.inject_remediation_node() on the Step 4.8 double-
+    failure branch. Generates a single new prerequisite CourseNode that directly
+    addresses the failed_node's likely conceptual gap.
+    """
+    raise NotImplementedError
+
+============================================================
+FILE: backend/app\agents\workflow.py
+============================================================
+
+"""
+backend/app/agents/workflow.py
+
+Compiles the 5-agent LangGraph StateGraph exactly as diagrammed in blueprint
+Section 3. Each function below is a thin adapter: unpack CourseGraphState,
+call the real agent function, return a partial-state dict for LangGraph to merge.
+"""
+
+from langgraph.graph import END, StateGraph
+
+from app.agents.agent_fact_checker import audit_content, audit_math
+from app.agents.agent_hunter import hunt_all_resources
+from app.agents.agent_personalizer import generate_lesson
+from app.agents.agent_quiz import generate_quiz, grade_submission
+from app.agents.agent_syllabus import generate_syllabus
+from app.core.state_manager import apply_quiz_result
+from app.schemas.course_schemas import CourseGraphState
+
+
+async def _syllabus_node(state: CourseGraphState) -> dict:
+    """Adapter for Agent 1 — see agent_syllabus.generate_syllabus."""
+    # TODO: graph = await generate_syllabus(topic, state.user_profile, time_budget)
+    # TODO: return {"course_graph": graph}
+    raise NotImplementedError
+
+
+async def _hunter_node(state: CourseGraphState) -> dict:
+    """Adapter for Agent 2 — see agent_hunter.hunt_all_resources."""
+    resources = await hunt_all_resources(state.course_graph)
+    return {"resources": resources}  # merged via merge_resources reducer
+
+
+async def _personalizer_node(state: CourseGraphState) -> dict:
+    """Adapter for Agent 3 — only meaningful once active_node_id is set (lazy trigger)."""
+    if state.active_node_id is None:
+        return {}
+    # TODO: sources = [r for r in state.resources.values() if r.node_id == state.active_node_id]
+    # TODO: lesson = await generate_lesson(state.active_node_id, sources, state.user_profile)
+    # TODO: return {"active_lesson": lesson}
+    raise NotImplementedError
+
+
+async def _fact_checker_mode_a_node(state: CourseGraphState) -> dict:
+    """Adapter for Agent 5 Mode A — gates lesson delivery (Step 4.5)."""
+    if state.active_lesson is None:
+        return {}
+    # TODO: sources = [...] (same filter as above)
+    # TODO: audit = await audit_content(state.active_lesson, sources)
+    # TODO: return {"active_audit": audit}
+    raise NotImplementedError
+
+
+async def _quiz_generator_node(state: CourseGraphState) -> dict:
+    """Adapter for Agent 4 (generation half) — Step 4.7."""
+    if state.active_lesson is None:
+        return {}
+    quiz = await generate_quiz(state.active_lesson)
+    return {"active_quiz": quiz}
+
+
+async def _gatekeeper_node(state: CourseGraphState) -> dict:
+    """State Machine Gatekeeper — the final box in the Section 3 diagram. Applies
+    depth cap + concurrency reducers; delegates the actual branch logic to
+    core/state_manager.apply_quiz_result."""
+    if state.last_quiz_result is None:
+        return {}
+    updated = apply_quiz_result(state, state.last_quiz_result)
+    return {"course_graph": updated.course_graph}
+
+
+def build_graph() -> StateGraph:
+    """
+    Compiles the StateGraph. Call once at app startup (see main.py); the compiled
+    graph is stateless/reusable across requests — per-request data lives entirely
+    in the CourseGraphState passed to .invoke()/.astream().
+    """
+    workflow = StateGraph(CourseGraphState)
+
+    workflow.add_node("syllabus_architect", _syllabus_node)
+    workflow.add_node("resource_hunter", _hunter_node)
+    workflow.add_node("personalizer", _personalizer_node)
+    workflow.add_node("fact_checker_mode_a", _fact_checker_mode_a_node)
+    workflow.add_node("assessment_generator", _quiz_generator_node)
+    workflow.add_node("gatekeeper", _gatekeeper_node)
+
+    workflow.set_entry_point("syllabus_architect")
+    workflow.add_edge("syllabus_architect", "resource_hunter")
+    workflow.add_edge("resource_hunter", "personalizer")
+    workflow.add_edge("personalizer", "fact_checker_mode_a")
+    workflow.add_edge("fact_checker_mode_a", "assessment_generator")
+    workflow.add_edge("assessment_generator", "gatekeeper")
+    workflow.add_edge("gatekeeper", END)
+
+    return workflow.compile()
+
+
+graph = build_graph()
+
+============================================================
+FILE: backend/app\agents\__init__.py
+============================================================
+
+
+
+============================================================
+FILE: backend/app\api\routes_course.py
+============================================================
+
+"""
+backend/app/api/routes_course.py
+
+FastAPI routes for course lifecycle: start a course, open a node, request a
+rephrase, change the depth slider. Delegates all real logic to agents/workflow.py
+and core/state_manager.py — this file should stay thin.
+"""
+
+from fastapi import APIRouter, Depends, HTTPException
+from uuid import UUID
+
+from app.agents.workflow import graph
+from app.schemas.course_schemas import (
+    NodeContentResponse,
+    RephraseRequest,
+    StartCourseRequest,
+    StartCourseResponse,
+)
+
+router = APIRouter(prefix="/api/course", tags=["course"])
+
+
+@router.post("/start", response_model=StartCourseResponse)
+async def start_course(payload: StartCourseRequest) -> StartCourseResponse:
+    """Step 4.1-4.2. Kicks off the LangGraph run through syllabus generation only
+    (resource hunting can run eagerly or be deferred — TODO: decide invoke scope)."""
+    # TODO: initial_state = CourseGraphState(user_profile=payload.profile, ...)
+    # TODO: result_state = await graph.ainvoke(initial_state)
+    # TODO: return StartCourseResponse(course_graph=result_state.course_graph)
+    raise NotImplementedError
+
+
+@router.get("/{course_id}/node/{node_id}", response_model=NodeContentResponse)
+async def open_node(course_id: UUID, node_id: UUID) -> NodeContentResponse:
+    """Step 4.4-4.5. Lazy-triggers Agent 3 + Agent 5 Mode A for this node if not
+    already generated; 423-locked if the node's prerequisites aren't COMPLETED."""
+    # TODO: load state for course_id, check node.status != LOCKED else raise HTTPException(423)
+    raise NotImplementedError
+
+
+@router.post("/{course_id}/node/{node_id}/rephrase")
+async def rephrase_node_section(course_id: UUID, node_id: UUID, payload: RephraseRequest):
+    """Step 4.6 highlight-rephrase handler."""
+    raise NotImplementedError
+
+============================================================
+FILE: backend/app\api\routes_quiz.py
+============================================================
+
+"""
+backend/app/api/routes_quiz.py
+
+FastAPI routes for the assessment gate. Always serves PublicQuizPackage /
+PublicMCQQuestion (Section 10 schemas) — never the internal QuizPackage directly,
+since that carries the answer key.
+"""
+
+from fastapi import APIRouter
+from uuid import UUID
+
+from app.agents.agent_quiz import grade_submission
+from app.core.state_manager import apply_quiz_result
+from app.schemas.course_schemas import PublicQuizPackage, QuizResult, QuizSubmission
+
+router = APIRouter(prefix="/api/quiz", tags=["quiz"])
+
+
+@router.get("/{node_id}", response_model=PublicQuizPackage)
+async def get_quiz(node_id: UUID) -> PublicQuizPackage:
+    """Step 4.7. Returns the answer-key-stripped quiz for an ASSESSMENT-status node."""
+    # TODO: load internal QuizPackage, map to PublicQuizPackage (drop correct_option_index etc)
+    raise NotImplementedError
+
+
+@router.post("/{node_id}/submit", response_model=QuizResult)
+async def submit_quiz(node_id: UUID, submission: QuizSubmission) -> QuizResult:
+    """Step 4.8. Grades via agent_quiz.grade_submission, then routes the result
+    through state_manager.apply_quiz_result for the COMPLETED/REMEDIATION/
+    injection/HUMAN_REVIEW branch."""
+    # TODO: package = load internal QuizPackage for node_id
+    # TODO: result = await grade_submission(package, submission)
+    # TODO: apply_quiz_result(state, result)  # mutates + persists state
+    raise NotImplementedError
+
+============================================================
+FILE: backend/app\api\__init__.py
+============================================================
+
+
+
+============================================================
+FILE: backend/app\core\config.py
+============================================================
+
+"""
+backend/app/core/config.py
+
+Loads and validates all environment configuration for the app. Nothing here talks
+to the network or the DB — it's pure config so it can be imported anywhere without
+side effects.
+"""
+
+from functools import lru_cache
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    # --- AI engine ---
+    gemini_api_key: str
+    gemini_model_name: str = "gemini-3.5-flash"
+    gemini_rpm_limit: int = Field(default=60, description="Used by Agent 5 Mode A truncation budget")  # noqa: F821  (Field imported below)
+
+    # --- Search / ingestion providers ---
+    tavily_api_key: str | None = None
+    youtube_max_concurrent_requests: int = 3          # YouTube Circuit Breaker (Step 4.3)
+    duckduckgo_semaphore_limit: int = 1                # Tiered search fallback cap (Step 4.3)
+
+    # --- Safety / verification tunables ---
+    ssrf_blocked_cidrs: list[str] = ["169.254.0.0/16", "127.0.0.0/8"]
+    math_verifier_timeout_sec: int = 5                 # Sandboxed subprocess kill switch
+    ahdp_decoy_ratio: float = 0.30                      # 70/30 real vs decoy hints (Step 4.7)
+    quiz_pass_threshold_percent: float = 80.0
+    max_injection_depth: int = 2                        # Bounded remediation cap (Step 4.8)
+
+    # --- Frontend / CORS ---
+    frontend_origin: str = "http://localhost:3000"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """FastAPI dependency-injectable singleton. Cached so .env is parsed once."""
+    return Settings()  # type: ignore[call-arg]
+
+============================================================
+FILE: backend/app\core\pce_calculator.py
+============================================================
+
+"""
+backend/app/core/pce_calculator.py
+
+Prerequisite Coverage Entropy (PCE) engine — one of the two "Novel Research Metrics"
+called out in the blueprint (Section 2). Runs once per freshly-generated CourseGraph,
+before the graph is handed off to Agent 2 for resource hunting.
+"""
+
+from app.schemas.course_schemas import CourseGraph, CourseNode, PCEScore
+
+PCE_BRIDGE_THRESHOLD = 0.65  # Tune empirically; higher = fewer bridge nodes injected
+
+
+def compute_pce_for_graph(graph: CourseGraph) -> list[PCEScore]:
+    """
+    Computes PCE(u -> v) for every directed prerequisite edge in the graph.
+
+    Inputs:  graph (read-only pass).
+    Outputs: list[PCEScore], one per edge, each flagging bridge_required when the
+             entropy exceeds PCE_BRIDGE_THRESHOLD.
+    """
+    scores: list[PCEScore] = []
+    # TODO: for each node, for each prerequisite_id -> compute entropy(prereq, node)
+    # TODO: append PCEScore(from_node_id=prereq, to_node_id=node.node_id, entropy_score=..., bridge_required=...)
+    return scores
+
+
+def inject_bridge_nodes(graph: CourseGraph, scores: list[PCEScore]) -> CourseGraph:
+    """
+    For every PCEScore with bridge_required=True, splices a new is_bridge_node=True
+    CourseNode between the two flagged nodes and rewires prerequisite_ids.
+
+    Inputs:  graph, scores (from compute_pce_for_graph).
+    Outputs: the mutated graph, and back-fills score.injected_bridge_node_id on each score.
+    """
+    # TODO: for score in scores where bridge_required: create bridge CourseNode
+    # TODO: rewire: to_node.prerequisite_ids -> replace from_node_id with bridge.node_id
+    # TODO:          bridge.prerequisite_ids = [from_node_id]
+    raise NotImplementedError
+
+
+def _entropy(from_node: CourseNode, to_node: CourseNode) -> float:
+    """
+    Core PCE math. Placeholder for whatever distance metric you settle on —
+    e.g. embedding cosine distance between node titles/descriptions, or a
+    keyword-overlap Jaccard-based entropy measure.
+    """
+    # TODO: implement the actual entropy formula from your research writeup
+    raise NotImplementedError
+
+============================================================
+FILE: backend/app\core\state_manager.py
+============================================================
+
+"""
+backend/app/core/state_manager.py
+
+Single source of truth for DAG node lock/unlock transitions (Step 4.8) and the
+bounded remediation sub-graph injection logic. Every agent calls into this module
+rather than mutating CourseNode.status directly, so the transition rules stay in
+exactly one place.
+"""
+
+from uuid import UUID
+
+from app.core.config import get_settings
+from app.schemas.course_schemas import (
+    CourseGraphState,
+    CourseNode,
+    NodeStatus,
+    QuizResult,
+)
+
+
+def unlock_dependent_nodes(state: CourseGraphState, completed_node_id: UUID) -> list[UUID]:
+    """
+    Scans course_graph.nodes for any LOCKED node whose prerequisite_ids are now
+    all COMPLETED, and flips them to UNLOCKED.
+
+    Inputs:  state (read/write), completed_node_id (the node that just passed).
+    Outputs: list of node_ids that were newly unlocked (for SSE/websocket push
+             to DagCanvas.tsx so the frontend can animate the unlock).
+    """
+    # TODO: build a completed_id set from state.course_graph.nodes
+    # TODO: for each LOCKED node, check prerequisite_ids.issubset(completed_ids)
+    # TODO: flip status -> UNLOCKED, collect node_id, return the list
+    raise NotImplementedError
+
+
+def apply_quiz_result(state: CourseGraphState, result: QuizResult) -> CourseGraphState:
+    """
+    The Step 4.8 decision tree. Mutates and returns state.
+
+    Branches:
+      - result.passed                       -> COMPLETED, unlock_dependent_nodes()
+      - not passed, injection_depth < max    -> REMEDIATION notes appended, fresh quiz
+                                                 requested (handled by agent_quiz.py caller)
+      - not passed, injection_depth == max-1 -> inject bounded prerequisite sub-node,
+                                                 increment injection_depth
+      - not passed, injection_depth == max   -> HUMAN_REVIEW, execution paused
+    """
+    settings = get_settings()
+    node = _find_node(state, result.node_id)
+
+    # TODO: if result.passed: node.status = NodeStatus.COMPLETED; unlock_dependent_nodes(...)
+    # TODO: elif node.injection_depth < settings.max_injection_depth - 1: ... REMEDIATION branch
+    # TODO: elif node.injection_depth == settings.max_injection_depth - 1: inject_remediation_node(...)
+    # TODO: else: node.status = NodeStatus.HUMAN_REVIEW
+    raise NotImplementedError
+
+
+def inject_remediation_node(state: CourseGraphState, failed_node: CourseNode) -> CourseNode:
+    """
+    Bounded Sub-Graph Injection (Step 4.8). Creates a new prerequisite CourseNode,
+    inserts it directly before `failed_node` in the DAG, and increments
+    failed_node.injection_depth.
+
+    Inputs:  state, failed_node (the node the student double-failed).
+    Outputs: the newly created remediation CourseNode (Agent 1 will populate its
+             title/content on next access — this function only wires the graph edges).
+    """
+    # TODO: new_node = CourseNode(title=f"Remediation: {failed_node.title}", ...)
+    # TODO: failed_node.prerequisite_ids.append(new_node.node_id)
+    # TODO: failed_node.injection_depth += 1
+    # TODO: state.course_graph.nodes.append(new_node)
+    raise NotImplementedError
+
+
+def _find_node(state: CourseGraphState, node_id: UUID) -> CourseNode:
+    """Internal helper — raises if node_id isn't present in the current graph."""
+    for node in state.course_graph.nodes:
+        if node.node_id == node_id:
+            return node
+    raise KeyError(f"Node {node_id} not found in course graph")
+
+
+# Re-exported for discoverability — actual reducer implementations live alongside the
+# schemas they merge, in app/schemas/course_schemas.py (Section 9).
+from app.schemas.course_schemas import merge_resources, merge_telemetry  # noqa: E402,F401
+
+============================================================
+FILE: backend/app\core\__init__.py
+============================================================
+
+
+
+============================================================
+FILE: backend/app\schemas\course_schemas.py
+============================================================
+
+"""
+backend/app/schemas/course_schemas.py
+
+Central Pydantic v2 schema module for the Autonomous Micro-Curriculum Architect.
+Defines every typed contract exchanged between the 5-agent LangGraph swarm,
+the FastAPI routes, and the Next.js frontend (mirrored in types/index.ts).
+
+Design rules followed throughout this file:
+  - Every mutable/shared piece of state destined for LangGraph's StateGraph uses
+    `Annotated[..., reducer_fn]` so concurrent node writes merge instead of overwrite.
+  - Every model that crosses the backend/frontend boundary uses `model_config = ConfigDict(populate_by_name=True)`
+    so camelCase (frontend) and snake_case (backend) both resolve cleanly via `alias`.
+  - Enums are used everywhere a field has a fixed vocabulary (status, source type, etc.)
+    instead of raw strings, so invalid states fail at the schema boundary, not deep in agent logic.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from enum import Enum
+from typing import Annotated, Literal, Optional
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+# ======================================================================================
+# SECTION 1 — ENUMS & SHARED CONSTANTS
+#
+# Produced by:   n/a (static vocabulary)
+# Consumed by:   every agent + state_manager.py + routes_course.py + routes_quiz.py
+# Role:          Defines the fixed vocabularies referenced throughout Sections 4.1–4.10
+#                of the blueprint (node lock states, source tiers, question types, depth
+#                levels for the UI slider, etc). Centralizing these prevents typo-based
+#                state bugs across 5 independently-developed agents.
+# ======================================================================================
+
+class NodeStatus(str, Enum):
+    """Lifecycle of a single DAG node, driven by state_manager.py (Step 4.8)."""
+    LOCKED = "locked"                # Prerequisites not yet completed
+    UNLOCKED = "unlocked"            # Prerequisites met, content not yet generated
+    IN_PROGRESS = "in_progress"      # Agent 3 lazy-loading content for this node
+    ASSESSMENT = "assessment"        # Lesson delivered, quiz gate active (Step 4.7)
+    COMPLETED = "completed"          # Score >= 80%, children unlocked (Step 4.8)
+    REMEDIATION = "remediation"      # Single failure — fresh quiz issued (Step 4.8)
+    HUMAN_REVIEW = "human_review"    # injection_depth == 2, execution paused (Step 4.8)
+
+
+class SourceType(str, Enum):
+    """Which tier of Agent 2's fallback cascade produced a ResourcePayload (Step 4.3)."""
+    TAVILY = "tavily"
+    DUCKDUCKGO = "duckduckgo"
+    NCERT_LOCAL = "ncert_local"
+    YOUTUBE_TRANSCRIPT = "youtube_transcript"
+
+
+class ResourceHealth(str, Enum):
+    """Circuit-breaker outcome for a single resource fetch (Step 4.3)."""
+    OK = "ok"
+    DEGRADED = "degraded"    # Missing/blocked transcript — non-fatal, per blueprint
+    FAILED = "failed"
+
+
+class VisualType(str, Enum):
+    """Which declarative renderer on the frontend a visual spec targets (Step 4.4)."""
+    MERMAID = "mermaid"
+    PLOTLY_INTERACTIVE = "interactive-plot"
+    SVG = "svg"
+
+
+class DepthLevel(str, Enum):
+    """Local UI depth slider values (Step 4.6): ELI5 <-> Standard <-> Advanced."""
+    ELI5 = "eli5"
+    STANDARD = "standard"
+    ADVANCED = "advanced"
+
+
+class QuestionType(str, Enum):
+    """Assessment item types produced by Agent 4 (Step 4.7)."""
+    MCQ = "mcq"
+    SUBJECTIVE = "subjective"
+
+
+class HintKind(str, Enum):
+    """AHDP probing labels — real hints vs decoys, ~70/30 split (Step 4.7)."""
+    REAL = "real"
+    DECOY = "decoy"
+
+
+class AuditVerdict(str, Enum):
+    """Outcome of Agent 5 Mode A content audit (Step 4.5)."""
+    PASS = "pass"
+    CORRECTED = "corrected"     # Contradiction found and silently patched
+    FLAGGED = "flagged"         # Contradiction found, needs human eyes
+
+
+# ======================================================================================
+# SECTION 2 — DAG / COURSE STRUCTURE SCHEMAS
+#
+# Produced by:   agent_syllabus.py (Agent 1)
+# Consumed by:   state_manager.py, pce_calculator.py, DagCanvas.tsx (frontend),
+#                routes_course.py
+# Role:          Step 4.2. Agent 1 ingests {topic, profile, time_budget} and outputs a
+#                CourseGraph: atomic prerequisite nodes pruned via Critical Path Method
+#                (CPM) into a Minimal Viable Learning Path (MVLP). PCE bridge nodes get
+#                injected into this same structure post-hoc by pce_calculator.py.
+# ======================================================================================
+
+class CourseNode(BaseModel):
+    """
+    A single atomic topic node in the prerequisite DAG.
+
+    Inputs (set at creation by Agent 1): title, prerequisite_ids, estimated_minutes.
+    Outputs (mutated downstream by other agents/state_manager): status, injection_depth,
+    lesson_content_id (set once Agent 3 finishes), quiz_id (set once Agent 4 finishes).
+    """
+    model_config = ConfigDict(populate_by_name=True)
+
+    node_id: UUID = Field(default_factory=uuid4)
+    title: str = Field(..., description="Atomic concept title, e.g. 'Discriminant Formula'")
+    prerequisite_ids: list[UUID] = Field(
+        default_factory=list, description="Parent node IDs that must be COMPLETED to unlock this node"
+    )
+    status: NodeStatus = NodeStatus.LOCKED
+    estimated_minutes: int = Field(..., gt=0, description="Used by CPM pruning against the global time budget")
+    is_bridge_node: bool = Field(
+        default=False, description="True if auto-injected by the PCE engine rather than authored by Agent 1"
+    )
+    injection_depth: int = Field(
+        default=0, ge=0, le=2, description="Remediation sub-graph depth counter, capped per Step 4.8"
+    )
+    lesson_content_id: Optional[UUID] = Field(default=None, description="Set once Agent 3 generates LessonContent")
+    quiz_id: Optional[UUID] = Field(default=None, description="Set once Agent 4 generates a QuizPackage")
+
+
+class PCEScore(BaseModel):
+    """
+    Prerequisite Coverage Entropy result for a single directed edge (u -> v).
+    Produced by pce_calculator.py during Step 4.2; triggers bridge-node injection
+    into CourseGraph when entropy exceeds the smooth-transition threshold.
+    """
+    from_node_id: UUID
+    to_node_id: UUID
+    entropy_score: float = Field(..., ge=0.0, description="Higher = larger conceptual gap between nodes")
+    bridge_required: bool
+    injected_bridge_node_id: Optional[UUID] = Field(default=None)
+
+
+class CourseGraph(BaseModel):
+    """
+    The full DAG for one learning session. This is the top-level object returned by
+    Agent 1 and persisted by state_manager.py for the lifetime of the course.
+
+    Inputs: topic, grade_level, time_budget_minutes (from onboarding, Step 4.1).
+    Outputs: nodes (mutated in place as the course progresses through Steps 4.2-4.10).
+    """
+    course_id: UUID = Field(default_factory=uuid4)
+    topic: str
+    grade_level: str = Field(..., description="e.g. '10th-grade computer engineering enthusiast'")
+    time_budget_minutes: int = Field(..., gt=0)
+    nodes: list[CourseNode] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+    @model_validator(mode="after")
+    def _no_duplicate_titles(self) -> "CourseGraph":
+        titles = [n.title for n in self.nodes]
+        if len(titles) != len(set(titles)):
+            raise ValueError("CourseGraph contains duplicate node titles")
+        return self
+
+
+# ======================================================================================
+# SECTION 3 — USER PROFILE & COGNITIVE PERSONA SCHEMAS
+#
+# Produced by:   routes_course.py (initial onboarding form, Step 4.1) then continuously
+#                updated by state_manager.py from TelemetryEvent data (Step 4.9)
+# Consumed by:   agent_syllabus.py, agent_personalizer.py, agent_quiz.py
+# Role:          Captures the "behavioral persona" the blueprint describes in Step 4.1
+#                and evolves it into a permanent Step 4.10 cross-course profile.
+# ======================================================================================
+
+class UserProfile(BaseModel):
+    """
+    Static onboarding intake, collected once per user before the first course starts.
+    Read by Agent 1 (to calibrate DAG depth/pacing) and Agent 3 (to pick analogies).
+    """
+    user_id: UUID = Field(default_factory=uuid4)
+    academic_status_and_age: str = Field(..., description="e.g. '10th-grade computer engineering enthusiast'")
+    interests_and_analogies: list[str] = Field(
+        default_factory=list, description="e.g. ['gaming mechanics', 'sports tactics', 'code snippets']"
+    )
+    learning_habits: str = Field(..., description="e.g. 'Prefers step-by-step visual breakdowns over dense prose'")
+
+
+class TelemetryEvent(BaseModel):
+    """
+    One behavioral data point captured during a lesson (Step 4.9).
+    Produced by the frontend on every meaningful interaction, consumed by
+    state_manager.py to update CognitiveProfile below.
+    """
+    node_id: UUID
+    event_type: Literal[
+        "reading_duration", "depth_slider_change", "highlight_rephrase", "ahdp_hint_response"
+    ]
+    value: float | str = Field(..., description="Seconds for reading_duration, DepthLevel for slider, etc.")
+    timestamp: datetime = Field(default_factory=datetime.utcnow)
+
+
+class CognitiveProfile(BaseModel):
+    """
+    The persistent, cross-course behavioral profile (Step 4.10). This is what
+    "graduates" with the student — it never resets between courses.
+
+    Inputs: an append-only stream of TelemetryEvent objects.
+    Outputs: aggregate signals agent_syllabus.py and agent_personalizer.py read
+    on every future course to pre-calibrate depth and pacing.
+    """
+    user_id: UUID
+    avg_reading_duration_sec: float = Field(default=0.0)
+    preferred_depth_level: DepthLevel = DepthLevel.STANDARD
+    rephrase_request_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+    hint_dependency_score: float = Field(
+        default=0.0, ge=0.0, le=1.0, description="AHDP-derived score: real-hint reliance vs decoy immunity"
+    )
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+# ======================================================================================
+# SECTION 4 — RESOURCE INGESTION SCHEMAS
+#
+# Produced by:   agent_hunter.py (Agent 2), via youtube_tool.py / web_search_tool.py
+# Consumed by:   agent_personalizer.py (Agent 3), agent_fact_checker.py Mode A (Agent 5)
+# Role:          Step 4.3. Wraps every raw source pulled through the tiered fallback
+#                cascade (Tavily -> DuckDuckGo -> NCERT local corpus) plus YouTube
+#                transcripts, before they get merged into shared LangGraph state.
+# ======================================================================================
+
+class ResourcePayload(BaseModel):
+    """
+    One harvested raw source document for a single CourseNode.
+    This is the value type in the merge-reduced state dict:
+        Annotated[dict[str, ResourcePayload], merge_resources]
+    (see Section 9 below for the reducer itself).
+    """
+    resource_id: UUID = Field(default_factory=uuid4)
+    node_id: UUID
+    source_type: SourceType
+    source_url: Optional[str] = Field(default=None, description="None for local NCERT corpus hits")
+    raw_text: str = Field(..., description="Unprocessed transcript/article text before Agent 3 rewrites it")
+    health: ResourceHealth = ResourceHealth.OK
+    fetched_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class SSRFCheckResult(BaseModel):
+    """
+    Result of passing an outbound URL through the private-IP blocklist
+    (169.254.0.0/16, 127.0.0.0/8) before Agent 2 is allowed to fetch it.
+    """
+    url: str
+    is_safe: bool
+    blocked_reason: Optional[str] = Field(default=None)
+
+
+# ======================================================================================
+# SECTION 5 — PERSONALIZED CONTENT & VISUAL SCHEMAS
+#
+# Produced by:   agent_personalizer.py (Agent 3)
+# Consumed by:   agent_fact_checker.py Mode A (Agent 5), LessonViewer.tsx,
+#                MermaidRenderer.tsx, InteractivePlot.tsx (frontend)
+# Role:          Step 4.4. Lazy-triggered only when a user opens an UNLOCKED node.
+#                Bundles the rewritten Markdown/LaTeX lesson with declarative,
+#                sanitized visual specs (Mermaid strict mode, Plotly schema-validated
+#                JSON, DOMPurify-sanitized SVG).
+# ======================================================================================
+
+class VisualSpec(BaseModel):
+    """
+    One declarative, sanitized visual block embedded in a lesson.
+    `raw_code` is Mermaid syntax, a Plotly JSON spec (as a string), or sanitized SVG
+    markup depending on `visual_type` — the frontend dispatches on that field.
+    """
+    visual_id: UUID = Field(default_factory=uuid4)
+    visual_type: VisualType
+    raw_code: str
+    is_sanitized: bool = Field(default=False, description="True only after passing DOMPurify/schema validation")
+
+
+class LessonContent(BaseModel):
+    """
+    The full personalized lesson for one CourseNode at a given depth level.
+
+    Inputs: ResourcePayload list (raw material) + UserProfile (personalization target).
+    Outputs: consumed directly by Agent 5 Mode A for audit, then served to the frontend.
+    """
+    content_id: UUID = Field(default_factory=uuid4)
+    node_id: UUID
+    depth_level: DepthLevel
+    markdown_body: str = Field(..., description="Body text with embedded LaTeX, e.g. $ax^2+bx+c=0$")
+    visuals: list[VisualSpec] = Field(default_factory=list)
+    source_resource_ids: list[UUID] = Field(
+        default_factory=list, description="Traceability back to Section 4 ResourcePayloads used"
+    )
+    generated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class RephraseRequest(BaseModel):
+    """
+    Fired when a user highlights confusing text mid-lesson (Step 4.6).
+    Triggers a targeted, alternative-analogy re-generation from Agent 3.
+    """
+    node_id: UUID
+    highlighted_text: str
+    requested_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+# ======================================================================================
+# SECTION 6 — CONTENT AUDIT SCHEMAS (AGENT 5 / MODE A)
+#
+# Produced by:   agent_fact_checker.py Mode A
+# Consumed by:   state_manager.py (gates lesson delivery), routes_course.py
+# Role:          Step 4.5. Runs before a lesson is shown to the student — cross-checks
+#                Agent 3's synthesized Markdown against Agent 2's raw sources using
+#                semantic similarity truncation, and corrects contradictions.
+# ======================================================================================
+
+class ContentAuditResult(BaseModel):
+    """Outcome of auditing one LessonContent object against its source ResourcePayloads."""
+    content_id: UUID
+    verdict: AuditVerdict
+    corrections_made: list[str] = Field(
+        default_factory=list, description="Human-readable diff notes if verdict == CORRECTED"
+    )
+    similarity_score: float = Field(..., ge=0.0, le=1.0, description="Cosine similarity vs. truncated source text")
+
+
+# ======================================================================================
+# SECTION 7 — ASSESSMENT / QUIZ SCHEMAS (AGENT 4)
+#
+# Produced by:   agent_quiz.py (Agent 4)
+# Consumed by:   QuizGate.tsx, HintAccordion.tsx (frontend), routes_quiz.py,
+#                agent_fact_checker.py Mode B (for the math-bearing subjective answers)
+# Role:          Step 4.7. Generates the hybrid quiz gate: 3 MCQs + 1 subjective
+#                reasoning question + progressive AHDP hints (70/30 real/decoy split).
+# ======================================================================================
+
+class MCQQuestion(BaseModel):
+    """One multiple-choice item. `correct_option_index` is never sent to the frontend
+    as-is — routes_quiz.py strips it before the response leaves the server."""
+    question_id: UUID = Field(default_factory=uuid4)
+    prompt: str
+    options: list[str] = Field(..., min_length=2, max_length=6)
+    correct_option_index: int = Field(..., ge=0)
+
+
+class HintTier(BaseModel):
+    """One rung of the progressive hint ladder for a subjective question. `kind`
+    encodes whether this is a REAL scaffold or an AHDP DECOY probe (Step 4.7)."""
+    tier_index: int = Field(..., ge=0, description="0 = first hint shown, increments on request")
+    text: str
+    kind: HintKind
+
+
+class SubjectiveQuestion(BaseModel):
+    """
+    Open-ended written reasoning item, typically the final step-by-step math proof.
+    `expected_expression` is passed to Agent 5 Mode B for sandboxed SymPy verification
+    rather than being string-matched against the student's free text.
+    """
+    question_id: UUID = Field(default_factory=uuid4)
+    prompt: str
+    expected_expression: Optional[str] = Field(
+        default=None, description="SymPy-parseable ground-truth expression, if this is a math question"
+    )
+    hints: list[HintTier] = Field(default_factory=list)
+
+
+class QuizPackage(BaseModel):
+    """The complete assessment gate for one CourseNode, delivered as a single unit."""
+    quiz_id: UUID = Field(default_factory=uuid4)
+    node_id: UUID
+    mcqs: list[MCQQuestion] = Field(..., min_length=3, max_length=3, description="Exactly 3 per blueprint spec")
+    subjective: SubjectiveQuestion
+    generated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class QuizSubmission(BaseModel):
+    """Payload the frontend POSTs to routes_quiz.py when the student submits answers."""
+    quiz_id: UUID
+    mcq_answers: dict[UUID, int] = Field(..., description="question_id -> selected option index")
+    subjective_answer_text: str
+    hints_used: list[UUID] = Field(default_factory=list, description="tier ids the student revealed")
+
+
+class QuizResult(BaseModel):
+    """
+    Output of Agent 4's evaluation of a QuizSubmission (Step 4.8).
+    Drives state_manager.py's branch: COMPLETED / REMEDIATION / bounded sub-graph
+    injection / HUMAN_REVIEW.
+    """
+    quiz_id: UUID
+    node_id: UUID
+    score_percent: float = Field(..., ge=0.0, le=100.0)
+    passed: bool = Field(..., description="True iff score_percent >= 80.0")
+    remediation_notes: Optional[str] = Field(default=None, description="Set on single-failure branch")
+    resulting_node_status: NodeStatus
+
+
+# ======================================================================================
+# SECTION 8 — MATH VERIFICATION SCHEMAS (AGENT 5 / MODE B)
+#
+# Produced by:   agent_quiz.py (request side), agent_fact_checker.py Mode B (result side)
+# Consumed by:   sympy_verifier.py (isolated subprocess), agent_quiz.py (to finalize QuizResult)
+# Role:          Step 4.7. Any equation or math answer key is never trusted from the LLM
+#                directly — it is filtered through EXPR_ALLOWLIST regex and evaluated via
+#                parse_expr() with explicit symbol bindings in a sandboxed subprocess.
+# ======================================================================================
+
+class MathVerificationRequest(BaseModel):
+    """Sent from agent_quiz.py to the sandboxed sympy_verifier.py subprocess."""
+    expression_a: str = Field(..., description="Student-derived or generated expression, pre-regex-filtered")
+    expression_b: str = Field(..., description="Ground-truth expression to check equivalence against")
+    symbol_bindings: dict[str, float] = Field(
+        default_factory=dict, description="Explicit local symbol values, never eval'd from free-form input"
+    )
+
+
+class MathVerificationResult(BaseModel):
+    """Returned from the isolated subprocess back to agent_quiz.py / agent_fact_checker.py."""
+    is_equivalent: bool
+    error: Optional[str] = Field(default=None, description="Set if parse_expr() rejected either expression")
+
+
+# ======================================================================================
+# SECTION 9 — LANGGRAPH STATE & MERGE REDUCERS
+#
+# Produced by:   workflow.py (StateGraph compilation)
+# Consumed by:   every agent node function (they receive/return partial CourseGraphState)
+# Role:          The shared state object threaded through the entire LangGraph swarm
+#                (Section 3 diagram in the blueprint). Fields that multiple agents can
+#                write to concurrently use Annotated[..., reducer] so LangGraph merges
+#                partial updates instead of one agent's write clobbering another's.
+# ======================================================================================
+
+def merge_resources(
+    existing: dict[str, ResourcePayload], new: dict[str, ResourcePayload]
+) -> dict[str, ResourcePayload]:
+    """
+    Reducer for concurrent Agent 2 workers writing ResourcePayloads for different nodes
+    in parallel. Keyed by resource_id (str(UUID)) so no two workers can collide.
+    """
+    merged = dict(existing)
+    merged.update(new)
+    return merged
+
+
+def merge_telemetry(
+    existing: list[TelemetryEvent], new: list[TelemetryEvent]
+) -> list[TelemetryEvent]:
+    """Reducer that appends rather than overwrites — telemetry is append-only (Step 4.9)."""
+    return [*existing, *new]
+
+
+class CourseGraphState(BaseModel):
+    """
+    The single object LangGraph threads through Agents 1-5 (see the Section 3 swarm
+    diagram). Every field that more than one node can write to is Annotated with a
+    reducer function; single-writer fields are left as plain types.
+
+    Inputs: seeded once from UserProfile + initial topic/time_budget (Step 4.1).
+    Outputs: read by routes_course.py / routes_quiz.py to serve the frontend after
+    every node execution.
+    """
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    course_graph: CourseGraph
+    user_profile: UserProfile
+    cognitive_profile: CognitiveProfile
+
+    resources: Annotated[dict[str, ResourcePayload], merge_resources] = Field(default_factory=dict)
+    telemetry_log: Annotated[list[TelemetryEvent], merge_telemetry] = Field(default_factory=list)
+
+    active_node_id: Optional[UUID] = Field(default=None)
+    active_lesson: Optional[LessonContent] = Field(default=None)
+    active_audit: Optional[ContentAuditResult] = Field(default=None)
+    active_quiz: Optional[QuizPackage] = Field(default=None)
+    last_quiz_result: Optional[QuizResult] = Field(default=None)
+
+
+# ======================================================================================
+# SECTION 10 — API REQUEST/RESPONSE WRAPPERS
+#
+# Produced by / Consumed by:  routes_course.py, routes_quiz.py  (FastAPI request bodies
+#                              and response models — the only schemas that cross the
+#                              HTTP boundary to api_client.ts on the frontend)
+# Role:          Thin wrappers so route signatures stay typed and OpenAPI docs stay
+#                accurate, without exposing internal-only fields (e.g. correct_option_index,
+#                expected_expression) to the client.
+# ======================================================================================
+
+class StartCourseRequest(BaseModel):
+    """POST body for the onboarding endpoint (Step 4.1)."""
+    profile: UserProfile
+    topic: str
+    time_budget_minutes: int = Field(..., gt=0)
+
+
+class StartCourseResponse(BaseModel):
+    """Response for a freshly-generated course, post CPM pruning + PCE bridging (Step 4.2)."""
+    course_graph: CourseGraph
+
+
+class NodeContentResponse(BaseModel):
+    """
+    Response when a user opens an UNLOCKED node (Step 4.4-4.5). `lesson` has already
+    passed Agent 5 Mode A audit by the time it reaches this response.
+    """
+    lesson: LessonContent
+    audit: ContentAuditResult
+
+
+class PublicMCQQuestion(BaseModel):
+    """Frontend-safe view of MCQQuestion — correct_option_index deliberately omitted."""
+    question_id: UUID
+    prompt: str
+    options: list[str]
+
+
+class PublicQuizPackage(BaseModel):
+    """Frontend-safe view of QuizPackage served by routes_quiz.py GET endpoint."""
+    quiz_id: UUID
+    node_id: UUID
+    mcqs: list[PublicMCQQuestion]
+    subjective_prompt: str
+
+============================================================
+FILE: backend/app\schemas\__init__.py
+============================================================
+
+
+
+============================================================
+FILE: backend/app\tools\sanitizer.py
+============================================================
+
+"""
+backend/app/tools/sanitizer.py
+
+Server-side sanitization gate for every declarative visual Agent 3 generates.
+Nothing with is_sanitized=False is allowed to leave agent_personalizer.py.
+"""
+
+import json
+
+from app.schemas.course_schemas import VisualSpec, VisualType
+
+PLOTLY_ALLOWED_KEYS = {"data", "layout", "config"}   # Schema bound — reject anything else
+
+
+def sanitize_visual(spec: VisualSpec) -> VisualSpec:
+    """
+    Dispatches on spec.visual_type to the correct sanitizer, and returns a copy
+    with is_sanitized=True. Raises ValueError on anything that can't be cleaned.
+    """
+    if spec.visual_type == VisualType.SVG:
+        clean_code = _sanitize_svg(spec.raw_code)
+    elif spec.visual_type == VisualType.MERMAID:
+        clean_code = _validate_mermaid_strict(spec.raw_code)
+    elif spec.visual_type == VisualType.PLOTLY_INTERACTIVE:
+        clean_code = _validate_plotly_schema(spec.raw_code)
+    else:
+        raise ValueError(f"Unknown visual_type: {spec.visual_type}")
+
+    return spec.model_copy(update={"raw_code": clean_code, "is_sanitized": True})
+
+
+def _sanitize_svg(raw_svg: str) -> str:
+    """
+    TODO: shell out to a Node DOMPurify subprocess (or an equivalent Python SVG
+    sanitizer) to strip <script>, on*= handlers, external hrefs, etc.
+    """
+    raise NotImplementedError
+
+
+def _validate_mermaid_strict(raw_mermaid: str) -> str:
+    """
+    TODO: confirm the diagram type is in an allowlist (flowchart, sequenceDiagram,
+    stateDiagram-v2, etc.) and reject any `click` directives or raw HTML injection
+    inside node labels. Frontend will additionally render with securityLevel:'strict'.
+    """
+    raise NotImplementedError
+
+
+def _validate_plotly_schema(raw_json: str) -> str:
+    """TODO: json.loads(raw_json), assert keys are a subset of PLOTLY_ALLOWED_KEYS,
+    assert no 'config.modeBarButtonsToAdd' custom JS injection, re-dump clean JSON."""
+    parsed = json.loads(raw_json)
+    # TODO: validate parsed.keys() <= PLOTLY_ALLOWED_KEYS, bounds-check slider ranges
+    raise NotImplementedError
+
+============================================================
+FILE: backend/app\tools\sympy_verifier.py
+============================================================
+
+"""
+backend/app/tools/sympy_verifier.py
+
+Sandboxed symbolic math verifier. Two layers of defense before anything reaches
+sympy.parse_expr(): (1) EXPR_ALLOWLIST regex rejects any token outside a safe
+whitelist, (2) the actual parse+compare runs in a subprocess with a hard timeout,
+so a pathological expression can't hang or crash the main API process.
+"""
+
+import re
+import subprocess
+import sys
+
+from app.core.config import get_settings
+from app.schemas.course_schemas import MathVerificationRequest, MathVerificationResult
+
+# Only digits, basic operators, parens, whitespace, and single/double-letter symbols.
+# Reject anything else (no dunder access, no function calls beyond a fixed set).
+EXPR_ALLOWLIST = re.compile(r"^[0-9a-zA-Z\s\+\-\*\/\^\(\)\.\,\_]+$")
+
+
+def is_expression_safe(expr: str) -> bool:
+    """Regex gate — must pass before the expression ever reaches a subprocess."""
+    return bool(EXPR_ALLOWLIST.fullmatch(expr.strip()))
+
+
+def verify_math(request: MathVerificationRequest) -> MathVerificationResult:
+    """
+    Public entrypoint called by agent_fact_checker.py Mode B.
+
+    Inputs:  request (expression_a, expression_b, symbol_bindings).
+    Outputs: MathVerificationResult(is_equivalent, error).
+
+    Flow:
+      1. Regex-check both expressions via is_expression_safe(); short-circuit with
+         an error result if either fails.
+      2. Shell out to `_run_in_subprocess()` with a timeout from settings.
+      3. Parse subprocess stdout (simplify(expression_a - expression_b) == 0) into
+         the result object.
+    """
+    settings = get_settings()
+    if not (is_expression_safe(request.expression_a) and is_expression_safe(request.expression_b)):
+        return MathVerificationResult(is_equivalent=False, error="Expression failed allowlist check")
+
+    # TODO: build the subprocess command, e.g.
+    #   [sys.executable, "-m", "app.tools._sympy_worker", expr_a, expr_b, json.dumps(bindings)]
+    # TODO: subprocess.run(..., timeout=settings.math_verifier_timeout_sec, capture_output=True)
+    # TODO: parse stdout/stderr into MathVerificationResult; catch TimeoutExpired -> error result
+    raise NotImplementedError
+
+
+def _run_in_subprocess(expr_a: str, expr_b: str, bindings: dict[str, float]) -> bool:
+    """
+    NOTE: This logic actually executes inside a *separate* worker module/process
+    (e.g. app/tools/_sympy_worker.py invoked via `python -m`), never inside the
+    main FastAPI process. Sketched here for reference only:
+
+        from sympy import symbols, simplify, sympify
+        syms = symbols(list(bindings.keys()))
+        a = sympify(expr_a, locals=dict(zip(bindings.keys(), syms)))
+        b = sympify(expr_b, locals=dict(zip(bindings.keys(), syms)))
+        return simplify(a.subs(bindings) - b.subs(bindings)) == 0
+    """
+    raise NotImplementedError
+
+============================================================
+FILE: backend/app\tools\web_search_tool.py
+============================================================
+
+"""
+backend/app/tools/web_search_tool.py
+
+Tiered, SSRF-filtered web search used by agent_hunter.py. Falls through
+Tavily -> DuckDuckGo (semaphore capped at 1) -> local NCERT corpus, per Step 4.3.
+"""
+
+import asyncio
+import ipaddress
+import socket
+from uuid import UUID
+
+from app.core.config import get_settings
+from app.schemas.course_schemas import ResourceHealth, ResourcePayload, SourceType, SSRFCheckResult
+
+_duckduckgo_semaphore = asyncio.Semaphore(1)
+
+
+def check_ssrf_safe(url: str) -> SSRFCheckResult:
+    """
+    Resolves the URL's host and checks it against settings.ssrf_blocked_cidrs
+    (169.254.0.0/16 link-local, 127.0.0.0/8 loopback) before any fetch is attempted.
+    """
+    settings = get_settings()
+    # TODO: hostname = urlparse(url).hostname; ip = socket.gethostbyname(hostname)
+    # TODO: for cidr in settings.ssrf_blocked_cidrs: if ip in ipaddress.ip_network(cidr): blocked
+    raise NotImplementedError
+
+
+async def fetch_via_tavily(query: str, node_id: UUID) -> ResourcePayload | None:
+    """Tier 1 of the cascade. Returns None (not an exception) on a clean miss,
+    so the caller can fall through to the next tier."""
+    # TODO: call Tavily API, run check_ssrf_safe on each result URL, wrap first hit
+    raise NotImplementedError
+
+
+async def fetch_via_duckduckgo(query: str, node_id: UUID) -> ResourcePayload | None:
+    """Tier 2. Rate-limited via _duckduckgo_semaphore (max 1 concurrent per Step 4.3)."""
+    async with _duckduckgo_semaphore:
+        # TODO: duckduckgo_search call, SSRF check, wrap result
+        raise NotImplementedError
+
+
+def fetch_from_ncert_local(query: str, node_id: UUID) -> ResourcePayload:
+    """Tier 3, guaranteed fallback — local pre-indexed NCERT textbook corpus.
+    Never fails; this is the floor of the cascade."""
+    # TODO: keyword/embedding search against the local corpus index
+    raise NotImplementedError
+
+
+async def hunt_resource(query: str, node_id: UUID) -> ResourcePayload:
+    """
+    Public entrypoint for agent_hunter.py. Runs the full Tavily -> DuckDuckGo ->
+    NCERT cascade and returns the first successful hit, marking health appropriately.
+    """
+    for fetcher in (fetch_via_tavily, fetch_via_duckduckgo):
+        # TODO: result = await fetcher(query, node_id); if result: return result
+        pass
+    return fetch_from_ncert_local(query, node_id)
+
+============================================================
+FILE: backend/app\tools\youtube_tool.py
+============================================================
+
+"""
+backend/app/tools/youtube_tool.py
+
+YouTube transcript ingestion with a circuit breaker: max N concurrent requests
+(settings.youtube_max_concurrent_requests), and any failure is captured as
+ResourceHealth.DEGRADED rather than propagated as an exception — per the blueprint's
+explicit instruction that missing transcripts must not be fatal.
+"""
+
+import asyncio
+from uuid import UUID
+
+from app.core.config import get_settings
+from app.schemas.course_schemas import ResourceHealth, ResourcePayload, SourceType
+
+_youtube_semaphore: asyncio.Semaphore | None = None
+
+
+def _get_semaphore() -> asyncio.Semaphore:
+    """Lazily builds the semaphore using the configured concurrency cap."""
+    global _youtube_semaphore
+    if _youtube_semaphore is None:
+        _youtube_semaphore = asyncio.Semaphore(get_settings().youtube_max_concurrent_requests)
+    return _youtube_semaphore
+
+
+async def fetch_transcript(video_id: str, node_id: UUID) -> ResourcePayload:
+    """
+    Public entrypoint for agent_hunter.py.
+
+    Inputs:  video_id, node_id.
+    Outputs: ResourcePayload — health=OK with raw_text populated on success,
+             health=DEGRADED with an empty/partial raw_text on any failure
+             (blocked, no captions, rate-limited, etc).
+    """
+    async with _get_semaphore():
+        try:
+            # TODO: transcript = YouTubeTranscriptApi.get_transcript(video_id)
+            # TODO: raw_text = " ".join(chunk["text"] for chunk in transcript)
+            raise NotImplementedError
+        except Exception:  # noqa: BLE001 — intentionally broad: never let this be fatal
+            return ResourcePayload(
+                node_id=node_id,
+                source_type=SourceType.YOUTUBE_TRANSCRIPT,
+                source_url=f"https://youtube.com/watch?v={video_id}",
+                raw_text="",
+                health=ResourceHealth.DEGRADED,
+            )
+
+============================================================
+FILE: backend/app\tools\__init__.py
+============================================================
+
+
+
+============================================================
+FILE: frontend/src\app\layout.tsx
+============================================================
+
+export const metadata = {
+  title: 'Next.js',
+  description: 'Generated by Next.js',
+}
+
+export default function RootLayout({
+  children,
+}: {
+  children: React.ReactNode
+}) {
+  return (
+    <html lang="en">
+      <body>{children}</body>
+    </html>
+  )
+}
+
+
+============================================================
+FILE: frontend/src\app\page.tsx
+============================================================
+
+/**
+ * frontend/src/app/page.tsx
+ *
+ * Onboarding landing page (Step 4.1). Collects academic status/age, interests &
+ * analogies, learning habits, topic, and time budget, then kicks off course
+ * generation via startCourse().
+ */
+
+"use client";
+
+import { useState } from "react";
+import { useRouter } from "next/navigation";
+import { startCourse } from "@/lib/api_client";
+
+export default function OnboardingPage() {
+  const router = useRouter();
+  const [academicStatusAndAge, setAcademicStatusAndAge] = useState("");
+  const [interests, setInterests] = useState<string[]>([]);
+  const [learningHabits, setLearningHabits] = useState("");
+  const [topic, setTopic] = useState("");
+  const [timeBudgetMinutes, setTimeBudgetMinutes] = useState(45);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  async function handleSubmit() {
+    setIsSubmitting(true);
+    try {
+      // TODO: const { course_graph } = await startCourse({
+      //   profile: { user_id: crypto.randomUUID(), academic_status_and_age: academicStatusAndAge,
+      //              interests_and_analogies: interests, learning_habits: learningHabits },
+      //   topic, time_budget_minutes: timeBudgetMinutes,
+      // });
+      // TODO: router.push(`/course/${course_graph.course_id}`);
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
+  // TODO: render form inputs for each field above, wired to their setState functions
+  return null;
+}
+
+============================================================
+FILE: frontend/src\app\course\[id]\page.tsx
+============================================================
+
+/**
+ * frontend/src/app/course/[id]/page.tsx
+ *
+ * Interactive workspace: DAG tree + lesson reader + quiz gate, composed together.
+ * Owns activeNodeId as top-level state and fetches course_graph on mount.
+ */
+
+"use client";
+
+import { useEffect, useState } from "react";
+import type { CourseGraph, NodeContentResponse } from "@/types";
+import { openNode } from "@/lib/api_client";
+import DagCanvas from "@/components/dag/DagCanvas";
+import LessonViewer from "@/components/content/LessonViewer";
+import QuizGate from "@/components/quiz/QuizGate";
+
+export default function CourseWorkspacePage({ params }: { params: { id: string } }) {
+  const [courseGraph, setCourseGraph] = useState<CourseGraph | null>(null);
+  const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
+  const [activeContent, setActiveContent] = useState<NodeContentResponse | null>(null);
+
+  useEffect(() => {
+    // TODO: fetch full CourseGraph for params.id (needs a GET /api/course/{id} route
+    //       — not templated yet in routes_course.py; add it if you need this on refresh)
+  }, [params.id]);
+
+  async function handleNodeSelect(nodeId: string) {
+    setActiveNodeId(nodeId);
+    // TODO: const content = await openNode(params.id, nodeId); setActiveContent(content);
+    // TODO: catch 423 -> show "still locked" state instead of throwing
+  }
+
+  // TODO: layout: <DagCanvas .../> sidebar + <LessonViewer .../> / <QuizGate .../> main pane
+  //       depending on the active node's status (ASSESSMENT -> QuizGate, else LessonViewer)
+  return null;
+}
+
+============================================================
+FILE: frontend/src\components\content\InteractivePlot.tsx
+============================================================
+
+/**
+ * frontend/src/components/content/InteractivePlot.tsx
+ *
+ * Renders a Plotly.js chart from a schema-validated JSON spec. Slider drags only
+ * mutate local component state and re-render the chart — no backend round-trip,
+ * per the blueprint's "updates real-time graph transformations" language (Step 4.6).
+ */
+"use client";
+import { useMemo, useState } from "react";
+import Plot from "react-plotly.js";
+
+interface InteractivePlotProps {
+  spec: string; // JSON string: { data, layout, config } — see tools/sanitizer.py PLOTLY_ALLOWED_KEYS
+}
+
+export default function InteractivePlot({ spec }: InteractivePlotProps) {
+  const parsed = useMemo(() => JSON.parse(spec), [spec]);
+  const [sliderValue, setSliderValue] = useState(0);
+
+  // TODO: derive plotData from parsed.data + sliderValue (e.g. recompute a curve's
+  //       parameter live as the user drags), render <Plot data={...} layout={parsed.layout} />
+  // TODO: render the actual <input type="range"> slider control wired to setSliderValue
+  return null;
+}
+
+============================================================
+FILE: frontend/src\components\content\LessonViewer.tsx
+============================================================
+
+/**
+ * frontend/src/components/content/LessonViewer.tsx
+ *
+ * Renders the personalized lesson: Markdown+LaTeX body via react-markdown +
+ * rehype-katex, plus one sub-renderer per VisualSpec (mermaid / plotly / svg).
+ * Also captures text selection to power the Step 4.6 rephrase-on-highlight flow.
+ */
+"use client";
+
+import ReactMarkdown from "react-markdown";
+import rehypeKatex from "rehype-katex";
+import type { LessonContent } from "@/types";
+import MermaidRenderer from "./MermaidRenderer";
+import InteractivePlot from "./InteractivePlot";
+
+interface LessonViewerProps {
+  lesson: LessonContent;
+  onRephraseRequest: (highlightedText: string) => void;
+}
+
+export default function LessonViewer({ lesson, onRephraseRequest }: LessonViewerProps) {
+  function handleTextSelection() {
+    const selection = window.getSelection()?.toString().trim();
+    // TODO: if selection is non-empty, show a small "Rephrase this" popover button
+    //       that calls onRephraseRequest(selection) when clicked
+  }
+
+  return (
+    <article onMouseUp={handleTextSelection}>
+      <ReactMarkdown rehypePlugins={[rehypeKatex]}>{lesson.markdown_body}</ReactMarkdown>
+
+      {lesson.visuals.map((visual) => {
+        // TODO: dispatch on visual.visual_type:
+        //   "mermaid" -> <MermaidRenderer code={visual.raw_code} />
+        //   "interactive-plot" -> <InteractivePlot spec={visual.raw_code} />
+        //   "svg" -> dangerouslySetInnerHTML (safe ONLY because sanitizer.py already ran)
+        return null;
+      })}
+    </article>
+  );
+}
+
+============================================================
+FILE: frontend/src\components\content\LocalDepthSlider.tsx
+============================================================
+
+/**
+ * frontend/src/components/content/LocalDepthSlider.tsx
+ *
+ * Three-position depth cursor: ELI5 / Standard / Advanced. Fires onChange on every
+ * position change; the parent page is responsible for debouncing + calling the
+ * (not-yet-templated) depth-change API route.
+ */
+
+import type { DepthLevel } from "@/types";
+
+const LEVELS: DepthLevel[] = ["eli5", "standard", "advanced"];
+
+interface LocalDepthSliderProps {
+  value: DepthLevel;
+  onChange: (level: DepthLevel) => void;
+}
+
+export default function LocalDepthSlider({ value, onChange }: LocalDepthSliderProps) {
+  // TODO: render a 3-position segmented control / range input over LEVELS,
+  //       calling onChange(LEVELS[index]) on each change
+  return null;
+}
+
+============================================================
+FILE: frontend/src\components\content\MermaidRenderer.tsx
+============================================================
+
+/**
+ * frontend/src/components/content/MermaidRenderer.tsx
+ *
+ * Renders sanitized Mermaid syntax with securityLevel: 'strict'. This is a second,
+ * client-side layer of defense on top of tools/sanitizer.py's server-side check —
+ * never relax securityLevel here even though the backend already validated it.
+ */
+"use client";
+import { useEffect, useRef } from "react";
+import mermaid from "mermaid";
+
+interface MermaidRendererProps {
+  code: string;
+}
+
+export default function MermaidRenderer({ code }: MermaidRendererProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    mermaid.initialize({ securityLevel: "strict", startOnLoad: false });
+    // TODO: mermaid.render(uniqueId, code).then(({svg}) => { if (containerRef.current) containerRef.current.innerHTML = svg })
+  }, [code]);
+
+  return <div ref={containerRef} role="img" aria-label="Diagram" />;
+}
+
+============================================================
+FILE: frontend/src\components\dag\DagCanvas.tsx
+============================================================
+
+/**
+ * frontend/src/components/dag/DagCanvas.tsx
+ *
+ * Visual DAG tree. Computes a layout from CourseGraph.nodes' prerequisite_ids
+ * edges and renders one NodeCard per node. Newly-unlocked nodes (per Step 4.8)
+ * should animate — that signal will come from a websocket/SSE push once wired up
+ * server-side (not yet templated in routes_course.py).
+ */
+
+import type { CourseGraph } from "@/types";
+import NodeCard from "./NodeCard";
+
+interface DagCanvasProps {
+  graph: CourseGraph;
+  activeNodeId: string | null;
+  onNodeSelect: (nodeId: string) => void;
+}
+
+export default function DagCanvas({ graph, activeNodeId, onNodeSelect }: DagCanvasProps) {
+  // TODO: compute a DAG layout (e.g. dagre.js) from graph.nodes + prerequisite_ids
+  // TODO: render edges as SVG lines/paths between computed node positions
+  // TODO: render one <NodeCard> per node at its computed position
+  return (
+    <div role="tree" aria-label={`Prerequisite graph for ${graph.topic}`}>
+      {graph.nodes.map((node) => (
+        <NodeCard
+          key={node.node_id}
+          node={node}
+          isActive={node.node_id === activeNodeId}
+          onSelect={() => onNodeSelect(node.node_id)}
+        />
+      ))}
+    </div>
+  );
+}
+
+============================================================
+FILE: frontend/src\components\dag\NodeCard.tsx
+============================================================
+
+/**
+ * frontend/src/components/dag/NodeCard.tsx
+ *
+ * Presentational card for one CourseNode. Color/icon driven entirely by
+ * node.status — no business logic lives here, only rendering.
+ */
+
+import type { CourseNode } from "@/types";
+
+interface NodeCardProps {
+  node: CourseNode;
+  isActive: boolean;
+  onSelect: () => void;
+}
+
+const STATUS_LABELS: Record<CourseNode["status"], string> = {
+  locked: "Locked",
+  unlocked: "Ready",
+  in_progress: "Generating…",
+  assessment: "Quiz",
+  completed: "Completed",
+  remediation: "Needs Review",
+  human_review: "Paused — Instructor Review",
+};
+
+export default function NodeCard({ node, isActive, onSelect }: NodeCardProps) {
+  const isClickable = node.status !== "locked";
+
+  // TODO: render a card with node.title, STATUS_LABELS[node.status], a bridge-node
+  //       indicator if node.is_bridge_node, disabled/greyed styling if !isClickable
+  return (
+    <button disabled={!isClickable} onClick={onSelect} aria-current={isActive}>
+      {/* TODO */}
+    </button>
+  );
+}
+
+============================================================
+FILE: frontend/src\components\quiz\HintAccordion.tsx
+============================================================
+
+/**
+ * frontend/src/components/quiz/HintAccordion.tsx
+ *
+ * Progressive hint reveal UI for AHDP probing. IMPORTANT: the backend's
+ * PublicQuizPackage / SubjectiveQuestion shapes should NOT expose HintKind to this
+ * component — if you find yourself needing it here, that's a sign the "public"
+ * schema in Section 10 needs another stripped-down hint type, since showing the
+ * student which hints are decoys defeats the entire measurement.
+ */
+"use client";
+interface HintAccordionProps {
+  tierIds: string[]; // opaque ids only — no kind, no text until revealed
+  onReveal: (tierId: string) => void;
+}
+
+export default function HintAccordion({ tierIds, onReveal }: HintAccordionProps) {
+  // TODO: render one collapsed row per tierId; on expand, call onReveal(tierId)
+  //       and (assuming a fetch-hint-text-on-demand endpoint you'll want to add)
+  //       load that tier's actual hint text
+  return null;
+}
+
+============================================================
+FILE: frontend/src\components\quiz\QuizGate.tsx
+============================================================
+
+/**
+ * frontend/src/components/quiz/QuizGate.tsx
+ *
+ * The assessment gate UI. Collects MCQ selections + the subjective free-text
+ * answer + which hint tiers were revealed, submits via api_client.submitQuiz,
+ * and reports the QuizResult upward so the parent page can react to the
+ * COMPLETED / REMEDIATION / HUMAN_REVIEW branch.
+ */
+"use client";
+import { useState } from "react";
+import type { PublicQuizPackage, QuizResult } from "@/types";
+import { submitQuiz } from "@/lib/api_client";
+import HintAccordion from "./HintAccordion";
+
+interface QuizGateProps {
+  nodeId: string;
+  quiz: PublicQuizPackage;
+  onResult: (result: QuizResult) => void;
+}
+
+export default function QuizGate({ nodeId, quiz, onResult }: QuizGateProps) {
+  const [mcqAnswers, setMcqAnswers] = useState<Record<string, number>>({});
+  const [subjectiveAnswer, setSubjectiveAnswer] = useState("");
+  const [hintsUsed, setHintsUsed] = useState<string[]>([]);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  async function handleSubmit() {
+    setIsSubmitting(true);
+    try {
+      const result = await submitQuiz(nodeId, {
+        quiz_id: quiz.quiz_id,
+        mcq_answers: mcqAnswers,
+        subjective_answer_text: subjectiveAnswer,
+        hints_used: hintsUsed,
+      });
+      onResult(result);
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
+  // TODO: render quiz.mcqs as radio groups writing into mcqAnswers
+  // TODO: render a textarea for subjectiveAnswer
+  // TODO: render <HintAccordion .../> feeding into hintsUsed
+  // TODO: submit button calling handleSubmit, disabled while isSubmitting
+  return null;
+}
+
+============================================================
+FILE: frontend/src\lib\api_client.ts
+============================================================
+
+/**
+ * frontend/src/lib/api_client.ts
+ *
+ * Thin fetch wrapper around routes_course.py / routes_quiz.py. Every function here
+ * corresponds 1:1 to a FastAPI route — keep it that way so the mapping stays obvious.
+ */
+
+import type {
+  NodeContentResponse,
+  PublicQuizPackage,
+  QuizResult,
+  QuizSubmission,
+  StartCourseRequest,
+  StartCourseResponse,
+  LessonContent,
+} from "@/types";
+
+const BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
+
+export class ApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  // TODO: fetch(`${BASE_URL}${path}`, { headers: {"Content-Type": "application/json"}, ...init })
+  // TODO: if (!res.ok) throw new ApiError(res.status, await res.text())
+  // TODO: return res.json() as Promise<T>
+  throw new Error("Not implemented");
+}
+
+/** POST /api/course/start — Step 4.1-4.2 onboarding submit. */
+export function startCourse(payload: StartCourseRequest): Promise<StartCourseResponse> {
+  return request("/api/course/start", { method: "POST", body: JSON.stringify(payload) });
+}
+
+/** GET /api/course/{courseId}/node/{nodeId} — Step 4.4-4.5 lazy node open.
+ * Callers should catch a 423 (node still LOCKED) distinctly from other errors. */
+export function openNode(courseId: string, nodeId: string): Promise<NodeContentResponse> {
+  return request(`/api/course/${courseId}/node/${nodeId}`);
+}
+
+/** POST /api/course/{courseId}/node/{nodeId}/rephrase — Step 4.6 highlight handler. */
+export function requestRephrase(
+  courseId: string,
+  nodeId: string,
+  highlightedText: string
+): Promise<LessonContent> {
+  return request(`/api/course/${courseId}/node/${nodeId}/rephrase`, {
+    method: "POST",
+    body: JSON.stringify({ node_id: nodeId, highlighted_text: highlightedText }),
+  });
+}
+
+/** GET /api/quiz/{nodeId} — Step 4.7 quiz fetch (answer-key already stripped server-side). */
+export function getQuiz(nodeId: string): Promise<PublicQuizPackage> {
+  return request(`/api/quiz/${nodeId}`);
+}
+
+/** POST /api/quiz/{nodeId}/submit — Step 4.8 grading + branch trigger. */
+export function submitQuiz(nodeId: string, submission: QuizSubmission): Promise<QuizResult> {
+  return request(`/api/quiz/${nodeId}/submit`, {
+    method: "POST",
+    body: JSON.stringify(submission),
+  });
+}
+
+============================================================
+FILE: frontend/src\types\index.ts
+============================================================
+
+/**
+ * frontend/src/types/index.ts
+ *
+ * Mirrors backend/app/schemas/course_schemas.py. Field names and enum values are
+ * kept identical (snake_case) to the JSON the API actually returns, so there is no
+ * silent remapping layer that can drift out of sync with the backend.
+ *
+ * NOTE: internal-only fields (correct_option_index, expected_expression) are
+ * intentionally absent — the frontend only ever sees the "Public*" shapes.
+ */
+
+// ---- Section 1: Enums ----
+
+export type NodeStatus =
+  | "locked"
+  | "unlocked"
+  | "in_progress"
+  | "assessment"
+  | "completed"
+  | "remediation"
+  | "human_review";
+
+export type VisualType = "mermaid" | "interactive-plot" | "svg";
+
+export type DepthLevel = "eli5" | "standard" | "advanced";
+
+// ---- Section 2: DAG / Course structure ----
+
+export interface CourseNode {
+  node_id: string;
+  title: string;
+  prerequisite_ids: string[];
+  status: NodeStatus;
+  estimated_minutes: number;
+  is_bridge_node: boolean;
+  injection_depth: number;
+  lesson_content_id: string | null;
+  quiz_id: string | null;
+}
+
+export interface CourseGraph {
+  course_id: string;
+  topic: string;
+  grade_level: string;
+  time_budget_minutes: number;
+  nodes: CourseNode[];
+  created_at: string; // ISO datetime
+}
+
+// ---- Section 3: Profile (only the onboarding-relevant subset) ----
+
+export interface UserProfile {
+  user_id: string;
+  academic_status_and_age: string;
+  interests_and_analogies: string[];
+  learning_habits: string;
+}
+
+// ---- Section 5: Lesson content ----
+
+export interface VisualSpec {
+  visual_id: string;
+  visual_type: VisualType;
+  raw_code: string;
+  is_sanitized: boolean;
+}
+
+export interface LessonContent {
+  content_id: string;
+  node_id: string;
+  depth_level: DepthLevel;
+  markdown_body: string;
+  visuals: VisualSpec[];
+  source_resource_ids: string[];
+  generated_at: string;
+}
+
+// ---- Section 7: Quiz (public/answer-key-stripped shapes only) ----
+
+export interface PublicMCQQuestion {
+  question_id: string;
+  prompt: string;
+  options: string[];
+}
+
+export interface PublicQuizPackage {
+  quiz_id: string;
+  node_id: string;
+  mcqs: PublicMCQQuestion[];
+  subjective_prompt: string;
+}
+
+export interface QuizSubmission {
+  quiz_id: string;
+  mcq_answers: Record<string, number>; // question_id -> selected option index
+  subjective_answer_text: string;
+  hints_used: string[]; // tier ids revealed
+}
+
+export interface QuizResult {
+  quiz_id: string;
+  node_id: string;
+  score_percent: number;
+  passed: boolean;
+  remediation_notes: string | null;
+  resulting_node_status: NodeStatus;
+}
+
+// ---- Section 10: API wrappers ----
+
+export interface StartCourseRequest {
+  profile: UserProfile;
+  topic: string;
+  time_budget_minutes: number;
+}
+
+export interface StartCourseResponse {
+  course_graph: CourseGraph;
+}
+
+export interface NodeContentResponse {
+  lesson: LessonContent;
+  audit: { verdict: "pass" | "corrected" | "flagged"; similarity_score: number };
+}
