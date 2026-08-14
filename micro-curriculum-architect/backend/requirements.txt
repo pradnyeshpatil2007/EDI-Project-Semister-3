@@ -1,0 +1,5 @@
+# Backend dependencies
+fastapi
+langgraph
+pydantic
+sympy
