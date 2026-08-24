@@ -1,21 +1,97 @@
+// ====================================================================================
+// frontend/src/components/quiz/HintAccordion.tsx
+// ====================================================================================
+
 /**
  * frontend/src/components/quiz/HintAccordion.tsx
  *
- * Progressive hint reveal UI for AHDP probing. IMPORTANT: the backend's
- * PublicQuizPackage / SubjectiveQuestion shapes should NOT expose HintKind to this
- * component — if you find yourself needing it here, that's a sign the "public"
- * schema in Section 10 needs another stripped-down hint type, since showing the
- * student which hints are decoys defeats the entire measurement.
+ * Progressive hint reveal UI for AHDP probing. The component only ever knows
+ * hint tiers by their numeric index (0..hintCount-1) — it has NO knowledge of
+ * HintKind at all, by design: showing the student which hints are real vs decoy
+ * defeats the entire measurement (see the original file-purpose note this
+ * component was templated from). Hint TEXT is fetched on demand per tier via
+ * fetchHintText, not bundled up front — see the flagged backend gap at the end
+ * of this response for why that fetch currently has nowhere real to land.
+ *
+ * REVEAL ORDER: enforced strictly sequential (tier N+1 cannot be opened before
+ * tier N has been revealed) — "progressive hint ladder" in the blueprint implies
+ * an ordered reveal, and letting a student jump straight to the most-revealing
+ * final tier would undermine the whole point of a graduated ladder.
  */
+
 "use client";
+
+import { useState } from "react";
+
 interface HintAccordionProps {
-  tierIds: string[]; // opaque ids only — no kind, no text until revealed
-  onReveal: (tierId: string) => void;
+  hintCount: number;
+  onReveal: (tierIndex: number) => void;
+  fetchHintText: (tierIndex: number) => Promise<string>;
 }
 
-export default function HintAccordion({ tierIds, onReveal }: HintAccordionProps) {
-  // TODO: render one collapsed row per tierId; on expand, call onReveal(tierId)
-  //       and (assuming a fetch-hint-text-on-demand endpoint you'll want to add)
-  //       load that tier's actual hint text
-  return null;
+type TierState =
+  | { status: "hidden" }
+  | { status: "loading" }
+  | { status: "loaded"; text: string }
+  | { status: "error"; message: string };
+
+export default function HintAccordion({ hintCount, onReveal, fetchHintText }: HintAccordionProps) {
+  const [tierStates, setTierStates] = useState<TierState[]>(
+    () => Array.from({ length: hintCount }, () => ({ status: "hidden" as const }))
+  );
+
+  const revealedCount = tierStates.filter((t) => t.status === "loaded").length;
+
+  async function handleReveal(tierIndex: number) {
+    // Sequential gate: can only reveal the next tier in line.
+    if (tierIndex !== revealedCount) return;
+    if (tierStates[tierIndex].status === "loading" || tierStates[tierIndex].status === "loaded") return;
+
+    setTierStates((prev) => prev.map((t, i) => (i === tierIndex ? { status: "loading" } : t)));
+
+    try {
+      const text = await fetchHintText(tierIndex);
+      setTierStates((prev) => prev.map((t, i) => (i === tierIndex ? { status: "loaded", text } : t)));
+      onReveal(tierIndex);
+    } catch {
+      setTierStates((prev) =>
+        prev.map((t, i) => (i === tierIndex ? { status: "error", message: "Couldn't load this hint." } : t))
+      );
+    }
+  }
+
+  return (
+    <div className="space-y-2">
+      <p className="text-sm font-medium text-gray-700">Need a hint?</p>
+      {tierStates.map((tierState, tierIndex) => {
+        const isUnlocked = tierIndex <= revealedCount;
+        return (
+          <div key={tierIndex} className="rounded-md border border-gray-200">
+            <button
+              type="button"
+              disabled={!isUnlocked || tierState.status === "loading"}
+              onClick={() => handleReveal(tierIndex)}
+              className={[
+                "flex w-full items-center justify-between px-3 py-2 text-left text-sm",
+                isUnlocked ? "cursor-pointer text-gray-800 hover:bg-gray-50" : "cursor-not-allowed text-gray-300",
+              ].join(" ")}
+            >
+              <span>Hint {tierIndex + 1}</span>
+              {tierState.status === "loading" && <span className="text-xs text-gray-400">Loading…</span>}
+              {tierState.status === "hidden" && isUnlocked && <span className="text-xs text-gray-400">Reveal</span>}
+            </button>
+
+            {tierState.status === "loaded" && (
+              <p className="border-t border-gray-100 px-3 py-2 text-sm text-gray-600">{tierState.text}</p>
+            )}
+            {tierState.status === "error" && (
+              <p role="alert" className="border-t border-gray-100 px-3 py-2 text-sm text-red-600">
+                {tierState.message}
+              </p>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
 }

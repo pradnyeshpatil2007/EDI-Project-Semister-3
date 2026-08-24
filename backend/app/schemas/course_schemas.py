@@ -388,7 +388,7 @@ class QuizSubmission(BaseModel):
     quiz_id: UUID
     mcq_answers: dict[UUID, int] = Field(..., description="question_id -> selected option index")
     subjective_answer_text: str
-    hints_used: list[UUID] = Field(default_factory=list, description="tier ids the student revealed")
+    hints_used: list[int] = Field(default_factory=list, description="tier ids the student revealed")
 
 
 class QuizResult(BaseModel):
@@ -531,3 +531,4 @@ class PublicQuizPackage(BaseModel):
     node_id: UUID
     mcqs: list[PublicMCQQuestion]
     subjective_prompt: str
+    hint_texts: list[str] = Field(default_factory=list)

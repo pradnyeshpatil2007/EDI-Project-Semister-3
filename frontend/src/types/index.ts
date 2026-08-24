@@ -88,6 +88,7 @@ export interface PublicQuizPackage {
   node_id: string;
   mcqs: PublicMCQQuestion[];
   subjective_prompt: string;
+  hint_texts: string[];
 }
 
 export interface QuizSubmission {

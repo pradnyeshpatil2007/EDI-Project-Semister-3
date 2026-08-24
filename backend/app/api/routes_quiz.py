@@ -84,6 +84,7 @@ def _to_public_quiz_package(package: QuizPackage) -> PublicQuizPackage:
             for mcq in package.mcqs
         ],
         subjective_prompt=package.subjective.prompt,
+        hint_texts=[hint.text for hint in package.subjective.hints] # Extract text only
     )
 
 
