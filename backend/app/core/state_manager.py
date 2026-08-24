@@ -14,6 +14,10 @@ a Double Failure (already in REMEDIATION, failing again): the FIRST failure move
 ASSESSMENT -> REMEDIATION without touching injection_depth; only a SECOND
 consecutive failure (status already REMEDIATION) triggers the injection_depth-gated
 branch (bounded sub-graph injection, or HUMAN_REVIEW once the cap is hit).
+
+ASYNC NOTE: apply_quiz_result and inject_remediation_node are both async because
+inject_remediation_node calls agent_syllabus.author_remediation_node, which makes a
+real Gemini call. Callers (routes_quiz.py in Phase 3) must `await` apply_quiz_result.
 """
 
 from uuid import UUID
@@ -42,6 +46,9 @@ def unlock_dependent_nodes(state: CourseGraphState, completed_node_id: UUID) -> 
              time this is called; see apply_quiz_result).
     Outputs: list of node_ids that were newly unlocked (for SSE/websocket push
              to DagCanvas.tsx so the frontend can animate the unlock).
+
+    Purely synchronous — no LLM/IO calls are involved in a lock/unlock scan, so
+    this stays a plain function even though its caller (apply_quiz_result) is async.
     """
     completed_ids = {
         node.node_id for node in state.course_graph.nodes if node.status == NodeStatus.COMPLETED
@@ -58,7 +65,7 @@ def unlock_dependent_nodes(state: CourseGraphState, completed_node_id: UUID) -> 
     return newly_unlocked
 
 
-def apply_quiz_result(state: CourseGraphState, result: QuizResult) -> CourseGraphState:
+async def apply_quiz_result(state: CourseGraphState, result: QuizResult) -> CourseGraphState:
     """
     The Step 4.8 decision tree. Mutates and returns state. Also back-fills
     result.resulting_node_status (and result.remediation_notes where applicable) so
@@ -78,6 +85,10 @@ def apply_quiz_result(state: CourseGraphState, result: QuizResult) -> CourseGrap
         node.injection_depth >= settings.max_injection_depth
                                                           -> double failure, at cap:
                                                              HUMAN_REVIEW, execution paused
+
+    ASYNC: awaits inject_remediation_node on the double-failure-under-cap branch,
+    since that path makes a real Gemini call via agent_syllabus.author_remediation_node.
+    Callers must `await apply_quiz_result(...)`.
     """
     settings = get_settings()
     node = _find_node(state, result.node_id)
@@ -99,7 +110,7 @@ def apply_quiz_result(state: CourseGraphState, result: QuizResult) -> CourseGrap
 
     # Second (or later) consecutive failure on this node.
     if node.injection_depth < settings.max_injection_depth:
-        inject_remediation_node(state, node)
+        await inject_remediation_node(state, node)
         result.remediation_notes = _build_remediation_notes(node, result)
         result.resulting_node_status = node.status  # LOCKED — set inside inject_remediation_node
     else:
@@ -110,7 +121,7 @@ def apply_quiz_result(state: CourseGraphState, result: QuizResult) -> CourseGrap
     return state
 
 
-def inject_remediation_node(state: CourseGraphState, failed_node: CourseNode) -> CourseNode:
+async def inject_remediation_node(state: CourseGraphState, failed_node: CourseNode) -> CourseNode:
     """
     Bounded Sub-Graph Injection (Step 4.8). Creates a new prerequisite CourseNode,
     inserts it directly before `failed_node` in the DAG, and increments
@@ -119,15 +130,16 @@ def inject_remediation_node(state: CourseGraphState, failed_node: CourseNode) ->
     Inputs:  state, failed_node (the node the student double-failed).
     Outputs: the newly created remediation CourseNode.
 
-    The new node is created via agent_syllabus.author_remediation_node so its title/
-    pacing is grounded in the failed node rather than a generic placeholder; content
-    (LessonContent, QuizPackage) is populated later, on-demand, the same lazy way as
-    any other node (Step 4.4) once the student opens it. It starts UNLOCKED rather
-    than LOCKED: by construction, failed_node's own original prerequisites must
-    already be COMPLETED (that's how the student reached failed_node in the first
-    place), so the remediation node has nothing further blocking it.
+    ASYNC: awaits agent_syllabus.author_remediation_node, which makes a real Gemini
+    call to author a title/pacing grounded in the failed node, rather than a
+    generic placeholder. Content (LessonContent, QuizPackage) is populated later,
+    on-demand, the same lazy way as any other node (Step 4.4) once the student
+    opens it. The new node starts UNLOCKED rather than LOCKED: by construction,
+    failed_node's own original prerequisites must already be COMPLETED (that's how
+    the student reached failed_node in the first place), so the remediation node
+    has nothing further blocking it.
     """
-    new_node = author_remediation_node(failed_node)
+    new_node = await author_remediation_node(failed_node)
     new_node.status = NodeStatus.UNLOCKED
     new_node.prerequisite_ids = []
     new_node.is_bridge_node = False
