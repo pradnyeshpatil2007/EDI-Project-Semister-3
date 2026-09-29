@@ -1,28 +1,22 @@
+// ====================================================================================
+// frontend/src/lib/api_client.ts  (FULL FILE — reissued with two new functions)
+// ====================================================================================
+
 /**
  * frontend/src/lib/api_client.ts
  *
  * Thin fetch wrapper around routes_course.py / routes_quiz.py. Every function here
  * corresponds 1:1 to a FastAPI route — keep it that way so the mapping stays obvious.
  *
- * ERROR HANDLING: the backend's two routers use specific HTTP status codes as part
- * of their actual contract, not just generic failure signals:
- *   - 423 Locked   (routes_course.open_node)   — the node's prerequisites aren't
- *                                                 COMPLETED yet.
- *   - 404 Not Found (both routers)             — course/node/session doesn't exist
- *                                                 (includes routes_quiz's
- *                                                 _NODE_TO_COURSE / _SESSION_STORE misses).
- *   - 409 Conflict  (routes_course.rephrase_node_section,
- *                     routes_quiz.get_quiz / submit_quiz) — the requested
- *                                                 operation doesn't match current
- *                                                 state (no active lesson/quiz for
- *                                                 that node, or a stale quiz_id).
- * ApiError carries the numeric status plus three boolean convenience flags so
- * callers (DagCanvas, LessonViewer, QuizGate) can branch on the specific case
- * without string-matching the detail message or repeating `error.status === 423`
- * inline at every call site.
+ * PHASE 5 ADDITIONS: getCourse (GET /{courseId}) and changeDepth
+ * (PATCH /{courseId}/node/{nodeId}/depth), matching the two new routes_course.py
+ * endpoints. Both reuse the same request()/ApiError plumbing as every other
+ * function here — no new error-handling patterns introduced.
  */
 
 import type {
+  CourseGraph,
+  DepthLevel,
   LessonContent,
   NodeContentResponse,
   PublicQuizPackage,
@@ -50,12 +44,6 @@ export class ApiError extends Error {
   }
 }
 
-/**
- * FastAPI's default error body shape is `{ "detail": string | object }`. This
- * extracts a human-readable message from that shape, falling back to the raw
- * response text if the body isn't JSON or doesn't match the expected shape (e.g.
- * a raw 502 from a proxy in front of the API, which won't be FastAPI-formatted).
- */
 async function extractErrorMessage(res: Response): Promise<string> {
   const rawText = await res.text();
   try {
@@ -80,11 +68,6 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       ...init,
     });
   } catch (networkError) {
-    // fetch() itself throws on network failure (offline, DNS, CORS preflight
-    // rejection, etc.) — normalize this into the same ApiError type so every
-    // caller has one error shape to handle, rather than a mix of ApiError and
-    // raw TypeError depending on failure mode. Status 0 signals "never reached
-    // the server" as distinct from any real HTTP status.
     const message = networkError instanceof Error ? networkError.message : "Network request failed";
     throw new ApiError(0, message);
   }
@@ -94,10 +77,6 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiError(res.status, message);
   }
 
-  // A 204 No Content or empty body would break res.json() — none of the current
-  // routes return one, but guarding here avoids a confusing parse error if a
-  // future endpoint (e.g. a DELETE) is added to either router without updating
-  // this client.
   const text = await res.text();
   return (text ? JSON.parse(text) : undefined) as T;
 }
@@ -108,15 +87,19 @@ export function startCourse(payload: StartCourseRequest): Promise<StartCourseRes
 }
 
 /**
+ * GET /api/course/{courseId} — Phase 5 addition. Returns the CURRENT CourseGraph,
+ * reflecting any server-side unlocks or remediation-node injections since the
+ * course started. Callers should treat a 404 (`error.isNotFound`) as "no
+ * server-side session for this id" and fall back to any locally cached graph.
+ */
+export function getCourse(courseId: string): Promise<CourseGraph> {
+  return request(`/api/course/${courseId}`);
+}
+
+/**
  * GET /api/course/{courseId}/node/{nodeId} — Step 4.4-4.5 lazy node open.
  * Callers should check `error.isLocked` (423 — node still LOCKED) distinctly
- * from other ApiErrors, e.g.:
- *   try {
- *     const content = await openNode(courseId, nodeId);
- *   } catch (err) {
- *     if (err instanceof ApiError && err.isLocked) { ... show "still locked" ... }
- *     else { ... show a generic error ... }
- *   }
+ * from other ApiErrors.
  */
 export function openNode(courseId: string, nodeId: string): Promise<NodeContentResponse> {
   return request(`/api/course/${courseId}/node/${nodeId}`);
@@ -124,10 +107,7 @@ export function openNode(courseId: string, nodeId: string): Promise<NodeContentR
 
 /**
  * POST /api/course/{courseId}/node/{nodeId}/rephrase — Step 4.6 highlight handler.
- * Returns the full updated LessonContent directly (routes_course.py's
- * rephrase_node_section has response_model=LessonContent, not a wrapper object).
- * A 409 (`error.isConflict`) means the node has no active lesson loaded yet —
- * the caller should prompt opening the node first rather than retrying blindly.
+ * Returns the full updated LessonContent directly.
  */
 export function requestRephrase(
   courseId: string,
@@ -141,11 +121,26 @@ export function requestRephrase(
 }
 
 /**
+ * PATCH /api/course/{courseId}/node/{nodeId}/depth — Phase 5 addition, Step 4.6
+ * local depth slider handler. Returns the full updated LessonContent. A 409
+ * (`error.isConflict`) means this node isn't the one with an active lesson
+ * loaded — the caller should open the node before changing its depth.
+ */
+export function changeDepth(
+  courseId: string,
+  nodeId: string,
+  newDepth: DepthLevel
+): Promise<LessonContent> {
+  return request(`/api/course/${courseId}/node/${nodeId}/depth`, {
+    method: "PATCH",
+    body: JSON.stringify({ new_depth: newDepth }),
+  });
+}
+
+/**
  * GET /api/quiz/{nodeId} — Step 4.7 quiz fetch (answer-key already stripped
  * server-side via PublicQuizPackage). A 409 (`error.isConflict`) means this node
- * isn't the one most recently opened in this course session (routes_quiz.py's
- * single-slot active_quiz design) — the caller should re-open the node before
- * retrying. A 404 (`error.isNotFound`) means the node/session doesn't exist at all.
+ * isn't the one most recently opened in this course session.
  */
 export function getQuiz(nodeId: string): Promise<PublicQuizPackage> {
   return request(`/api/quiz/${nodeId}`);
@@ -154,9 +149,7 @@ export function getQuiz(nodeId: string): Promise<PublicQuizPackage> {
 /**
  * POST /api/quiz/{nodeId}/submit — Step 4.8 grading + branch trigger.
  * A 409 (`error.isConflict`) covers both "no active quiz for this node" and "the
- * submission's quiz_id doesn't match the currently active quiz" (e.g. the quiz
- * was regenerated by re-opening the node in another tab) — the caller should
- * refetch via getQuiz() before letting the student resubmit.
+ * submission's quiz_id doesn't match the currently active quiz".
  */
 export function submitQuiz(nodeId: string, submission: QuizSubmission): Promise<QuizResult> {
   return request(`/api/quiz/${nodeId}/submit`, {

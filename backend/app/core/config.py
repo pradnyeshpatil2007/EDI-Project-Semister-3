@@ -16,7 +16,7 @@ class Settings(BaseSettings):
 
     # --- AI engine ---
     gemini_api_key: str
-    gemini_model_name: str = "gemini-3.5-flash"
+    gemini_model_name: str = "gemini-3.5-flash-lite"
     gemini_rpm_limit: int = Field(default=60, description="Used by Agent 5 Mode A truncation budget")  # noqa: F821  (Field imported below)
 
     # --- Search / ingestion providers ---
