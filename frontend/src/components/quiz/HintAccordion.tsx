@@ -22,6 +22,7 @@
 "use client";
 
 import { useState } from "react";
+import MarkdownText from "@/components/common/MarkdownText";
 
 interface HintAccordionProps {
   hintCount: number;
@@ -82,7 +83,9 @@ export default function HintAccordion({ hintCount, onReveal, fetchHintText }: Hi
             </button>
 
             {tierState.status === "loaded" && (
-              <p className="border-t border-gray-100 px-3 py-2 text-sm text-gray-600">{tierState.text}</p>
+              <div className="border-t border-gray-100 px-3 py-2 text-sm text-gray-600">
+                <MarkdownText content={tierState.text} />
+              </div>
             )}
             {tierState.status === "error" && (
               <p role="alert" className="border-t border-gray-100 px-3 py-2 text-sm text-red-600">

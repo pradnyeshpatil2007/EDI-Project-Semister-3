@@ -15,15 +15,24 @@
  */
 
 import type {
+  AssessmentCard,
   CourseGraph,
+  CourseSummary,
+  CustomQuizRequest,
   DepthLevel,
+  GenerationStatus,
   LessonContent,
+  MaterialUploadResponse,
   NodeContentResponse,
   PublicQuizPackage,
   QuizResult,
   QuizSubmission,
+  ScopeAssessmentRequest,
+  ScopeAssessmentResponse,
   StartCourseRequest,
   StartCourseResponse,
+  UserProfile,
+  YouTubeSearchResponse,
 } from "@/types";
 
 const BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
@@ -96,6 +105,11 @@ export function getCourse(courseId: string): Promise<CourseGraph> {
   return request(`/api/course/${courseId}`);
 }
 
+/** GET /api/course/{courseId}/status — Task 4.2 real-time generation status polling. */
+export function getCourseStatus(courseId: string): Promise<GenerationStatus> {
+  return request(`/api/course/${courseId}/status`);
+}
+
 /**
  * GET /api/course/{courseId}/node/{nodeId} — Step 4.4-4.5 lazy node open.
  * Callers should check `error.isLocked` (423 — node still LOCKED) distinctly
@@ -106,17 +120,22 @@ export function openNode(courseId: string, nodeId: string): Promise<NodeContentR
 }
 
 /**
- * POST /api/course/{courseId}/node/{nodeId}/rephrase — Step 4.6 highlight handler.
+ * POST /api/course/{courseId}/node/{nodeId}/rephrase — Step 4.6 highlight & doubt handler.
  * Returns the full updated LessonContent directly.
  */
 export function requestRephrase(
   courseId: string,
   nodeId: string,
-  highlightedText: string
+  highlightedText: string,
+  doubtQuery?: string
 ): Promise<LessonContent> {
   return request(`/api/course/${courseId}/node/${nodeId}/rephrase`, {
     method: "POST",
-    body: JSON.stringify({ node_id: nodeId, highlighted_text: highlightedText }),
+    body: JSON.stringify({
+      node_id: nodeId,
+      highlighted_text: highlightedText,
+      doubt_query: doubtQuery,
+    }),
   });
 }
 
@@ -147,6 +166,16 @@ export function getQuiz(nodeId: string): Promise<PublicQuizPackage> {
 }
 
 /**
+  * POST /api/quiz/{nodeId}/custom — Generate a tailored practice / retake assessment.
+  */
+export function createCustomQuiz(nodeId: string, config: CustomQuizRequest): Promise<PublicQuizPackage> {
+  return request(`/api/quiz/${nodeId}/custom`, {
+    method: "POST",
+    body: JSON.stringify(config),
+  });
+}
+
+/**
  * POST /api/quiz/{nodeId}/submit — Step 4.8 grading + branch trigger.
  * A 409 (`error.isConflict`) covers both "no active quiz for this node" and "the
  * submission's quiz_id doesn't match the currently active quiz".
@@ -155,5 +184,149 @@ export function submitQuiz(nodeId: string, submission: QuizSubmission): Promise<
   return request(`/api/quiz/${nodeId}/submit`, {
     method: "POST",
     body: JSON.stringify(submission),
+  });
+}
+
+/**
+ * GET /api/quiz/{nodeId}/cards — Retrieve all saved interactive assessment cards for a chapter.
+ */
+export function getNodeAssessmentCards(nodeId: string): Promise<AssessmentCard[]> {
+  return request(`/api/quiz/${nodeId}/cards`);
+}
+
+/**
+ * DELETE /api/quiz/{nodeId}/cards/{cardId} — Delete a saved interactive assessment card.
+ */
+export function deleteAssessmentCard(
+  nodeId: string,
+  cardId: string
+): Promise<{ deleted: boolean; card_id: string }> {
+  return request(`/api/quiz/${nodeId}/cards/${cardId}`, {
+    method: "DELETE",
+  });
+}
+
+/**
+ * POST /api/course/assess-scope — Pre-flight check to assess topic clarity.
+ */
+export function assessTopicScope(payload: ScopeAssessmentRequest): Promise<ScopeAssessmentResponse> {
+  return request(`/api/course/assess-scope`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * POST /api/course/{courseId}/node/{nodeId}/complete-orientation — Completes Chapter 0 orientation and unlocks subsequent nodes.
+ */
+export function completeOrientation(courseId: string, nodeId: string): Promise<CourseGraph> {
+  return request(`/api/course/${courseId}/node/${nodeId}/complete-orientation`, {
+    method: "POST",
+  });
+}
+
+/**
+ * POST /api/course/materials/upload — Uploads study materials (PDF, PPTX, DOCX, TXT, MD).
+ */
+export async function uploadMaterials(
+  files: File[],
+  sessionId?: string
+): Promise<MaterialUploadResponse> {
+  const formData = new FormData();
+  files.forEach((f) => formData.append("files", f));
+  if (sessionId) {
+    formData.append("session_id", sessionId);
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(`${BASE_URL}/api/course/materials/upload`, {
+      method: "POST",
+      body: formData,
+    });
+  } catch (networkError) {
+    const message = networkError instanceof Error ? networkError.message : "Network request failed";
+    throw new ApiError(0, message);
+  }
+
+  if (!res.ok) {
+    const message = await extractErrorMessage(res);
+    throw new ApiError(res.status, message);
+  }
+
+  return (await res.json()) as MaterialUploadResponse;
+}
+
+/**
+ * GET /api/user/profile — Fetches the saved user profile.
+ */
+export async function getUserProfile(): Promise<UserProfile | null> {
+  try {
+    return await request<UserProfile>(`/api/user/profile`);
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+/**
+ * POST /api/user/profile — Saves/updates the user profile.
+ */
+export function saveUserProfile(profile: UserProfile): Promise<UserProfile> {
+  return request<UserProfile>(`/api/user/profile`, {
+    method: "POST",
+    body: JSON.stringify(profile),
+  });
+}
+
+/**
+ * DELETE /api/user/profile — Deletes the saved user profile.
+ */
+export function deleteUserProfile(): Promise<{ status: string }> {
+  return request<{ status: string }>(`/api/user/profile`, {
+    method: "DELETE",
+  });
+}
+
+/**
+ * GET /api/course/history — Fetches the list of saved courses from disk.
+ */
+export function getCourseHistory(): Promise<CourseSummary[]> {
+  return request<CourseSummary[]>(`/api/course/history`);
+}
+
+/**
+ * PATCH /api/course/{courseId}/rename — Renames a course.
+ */
+export function renameCourse(courseId: string, title: string): Promise<CourseGraph> {
+  return request<CourseGraph>(`/api/course/${courseId}/rename`, {
+    method: "PATCH",
+    body: JSON.stringify({ title }),
+  });
+}
+
+/**
+ * DELETE /api/course/{courseId} — Deletes a course.
+ */
+export function deleteCourse(courseId: string): Promise<{ status: string; message: string }> {
+  return request<{ status: string; message: string }>(`/api/course/${courseId}`, {
+    method: "DELETE",
+  });
+}
+
+/**
+ * POST /api/course/{courseId}/node/{nodeId}/youtube — Runs the concept-scoped
+ * YouTube search & LLM transcript verification agent for a single chapter node.
+ */
+export function searchNodeYouTubeVideo(
+  courseId: string,
+  nodeId: string,
+  forceRefresh: boolean = false
+): Promise<YouTubeSearchResponse> {
+  return request<YouTubeSearchResponse>(`/api/course/${courseId}/node/${nodeId}/youtube`, {
+    method: "POST",
+    body: JSON.stringify({ force_refresh: forceRefresh }),
   });
 }

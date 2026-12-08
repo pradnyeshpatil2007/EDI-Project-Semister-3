@@ -13,6 +13,7 @@ unaffected.
 import asyncio
 import json
 import re
+import subprocess
 import sys
 
 from app.core.config import get_settings
@@ -48,9 +49,24 @@ def _bindings_are_safe(symbol_bindings: dict[str, float]) -> bool:
     return all(_SYMBOL_NAME_RE.fullmatch(key) is not None for key in symbol_bindings)
 
 
+def _run_worker_sync(cmd: list[str], timeout: float) -> tuple[int, str, str]:
+    """
+    Synchronous OS subprocess runner executed in a background worker thread via
+    asyncio.to_thread. This completely avoids asyncio's _make_subprocess_transport,
+    which is not implemented on Windows under SelectorEventLoop (Python 3.13 / Uvicorn).
+    """
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    return res.returncode, res.stdout, res.stderr
+
+
 async def verify_math(request: MathVerificationRequest) -> MathVerificationResult:
     """
-    Public entrypoint called by agent_fact_checker.py Mode B.
+    Public entrypoint called by agent_fact_checker.py Mode B and agent_quiz.py.
 
     Inputs:  request (expression_a, expression_b, symbol_bindings).
     Outputs: MathVerificationResult(is_equivalent, error).
@@ -58,13 +74,9 @@ async def verify_math(request: MathVerificationRequest) -> MathVerificationResul
     Flow:
       1. Regex + identifier checks on both expressions and every binding name;
          short-circuit with an error result if any fails.
-      2. Launch the isolated worker subprocess with a timeout from settings.
+      2. Launch the isolated worker subprocess in a thread with a timeout from settings.
       3. Parse the worker's single-line JSON stdout into the result object; a
          non-zero exit or malformed output is reported as an error, never raised.
-
-    NOTE: this is async (create_subprocess_exec + await), matching how
-    agent_fact_checker.audit_math already calls it (`await verify_math(request)`) —
-    no adjustment needed on that call site.
     """
     settings = get_settings()
 
@@ -74,39 +86,40 @@ async def verify_math(request: MathVerificationRequest) -> MathVerificationResul
     if not _bindings_are_safe(request.symbol_bindings):
         return MathVerificationResult(is_equivalent=False, error="Invalid symbol binding name")
 
+    cmd = [
+        sys.executable,
+        "-m",
+        "app.tools._sympy_worker",
+        request.expression_a,
+        request.expression_b,
+        json.dumps(request.symbol_bindings),
+    ]
+
     try:
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-m",
-            "app.tools._sympy_worker",
-            request.expression_a,
-            request.expression_b,
-            json.dumps(request.symbol_bindings),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        try:
+            import anyio
+            returncode, stdout, stderr = await anyio.to_thread.run_sync(
+                _run_worker_sync, cmd, float(settings.math_verifier_timeout_sec)
+            )
+        except ImportError:
+            returncode, stdout, stderr = await asyncio.to_thread(
+                _run_worker_sync, cmd, float(settings.math_verifier_timeout_sec)
+            )
+    except subprocess.TimeoutExpired:
+        return MathVerificationResult(is_equivalent=False, error="Math verification timed out")
     except OSError as exc:
         return MathVerificationResult(is_equivalent=False, error=f"Failed to launch verifier subprocess: {exc}")
 
-    try:
-        stdout, stderr = await asyncio.wait_for(
-            proc.communicate(), timeout=settings.math_verifier_timeout_sec
-        )
-    except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
-        return MathVerificationResult(is_equivalent=False, error="Math verification timed out")
-
-    if proc.returncode != 0:
-        err_text = stderr.decode("utf-8", errors="replace").strip() or "Unknown subprocess error"
+    if returncode != 0:
+        err_text = stderr.strip() or "Unknown subprocess error"
         return MathVerificationResult(is_equivalent=False, error=err_text[:500])
 
     try:
-        payload = json.loads(stdout.decode("utf-8").strip())
+        payload = json.loads(stdout.strip())
     except json.JSONDecodeError:
         return MathVerificationResult(is_equivalent=False, error="Malformed worker output")
 
     if payload.get("error"):
         return MathVerificationResult(is_equivalent=False, error=str(payload["error"])[:500])
 
-    return MathVerificationResult(is_equivalent=bool(payload.get("is_equivalent", False)), error=None)
+    return MathVerificationResult(is_equivalent=bool(payload.get("is_equivalent", False)), error=None)

@@ -96,7 +96,7 @@ async def fetch_via_tavily(query: str, node_id: UUID) -> ResourcePayload | None:
 
     def _search() -> dict:
         client = TavilyClient(api_key=settings.tavily_api_key)
-        return client.search(query=query, max_results=3, search_depth="basic")
+        return client.search(query=query[:300].strip(), max_results=3, search_depth="basic")
 
     try:
         response = await asyncio.to_thread(_search)
@@ -129,14 +129,20 @@ async def fetch_via_tavily(query: str, node_id: UUID) -> ResourcePayload | None:
 async def fetch_via_duckduckgo(query: str, node_id: UUID) -> ResourcePayload | None:
     """Tier 2. Rate-limited via _duckduckgo_semaphore (max 1 concurrent per Step 4.3)."""
     try:
-        from duckduckgo_search import DDGS
+        try:
+
+            from ddgs import DDGS
+
+        except ImportError:
+
+            from duckduckgo_search import DDGS
     except ImportError:
         logger.warning("duckduckgo-search not installed; skipping DuckDuckGo tier")
         return None
 
     def _search() -> list[dict]:
         with DDGS() as ddgs:
-            return list(ddgs.text(query, max_results=3))
+            return list(ddgs.text(query[:300].strip(), max_results=3))
 
     async with _duckduckgo_semaphore:
         try:

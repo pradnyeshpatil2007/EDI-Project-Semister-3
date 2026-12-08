@@ -143,6 +143,14 @@ def _validate_mermaid_strict(raw_mermaid: str) -> str:
     renders with securityLevel:'strict' as a second layer of defense.
     """
     stripped = raw_mermaid.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if lines and lines[0].strip().startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        stripped = "\n".join(lines).strip()
+
     if not stripped:
         raise ValueError("Empty Mermaid diagram source")
 
@@ -254,3 +262,68 @@ def sanitize_visual(spec: VisualSpec) -> VisualSpec:
         raise ValueError(f"Unknown visual_type: {spec.visual_type}")
 
     return spec.model_copy(update={"raw_code": clean_code, "is_sanitized": True})
+
+
+# ----------------------------------------------------------------------------------
+# Mathematical LaTeX delimiter normalization
+# ----------------------------------------------------------------------------------
+
+_COMMON_PROSE_WORDS = frozenset({
+    "the", "is", "are", "was", "were", "of", "to", "in", "and", "or", "when", "for", "where",
+    "according", "which", "from", "with", "that", "this", "these", "those", "lesson", "formula",
+    "equation", "symmetric", "axis", "located", "value", "roots", "both", "real", "find", "calculate",
+    "determine", "given", "standard", "form", "true", "false", "none", "above", "all", "select", "correct",
+    "statement", "following", "options", "which", "what", "how", "why", "whose", "distinct", "repeated",
+    "complex", "conjugate", "exist", "projectile", "motion", "example", "modeled", "discriminant",
+    "linear", "quadratic", "cubic", "polynomial", "graph", "parabola", "vertex", "intercept",
+})
+
+_LATEX_COMMANDS_RE = re.compile(
+    r"\\(?:frac|sqrt|pm|mp|times|div|cdot|sum|prod|int|partial|alpha|beta|gamma|delta|theta|lambda|pi|sigma|phi|psi|omega|Delta|Omega|Theta|le|ge|leq|geq|neq|ne|approx|equiv|in|notin|subset|cup|cap|to|rightarrow|leftarrow|infty|vec|mathbf|text|left|right|degree|circ)\b"
+)
+
+
+def normalize_latex_math(text: str) -> str:
+    """
+    Normalizes mathematical formulas in prompts, MCQ options, and hints so they
+    are properly wrapped in LaTeX math delimiters ($...$) for KaTeX rendering.
+    """
+    if not text or not isinstance(text, str):
+        return ""
+
+    s = text.strip()
+
+    # 1. Convert standard LaTeX display and inline delimiters \( ... \) -> $...$ and \[ ... \] -> $$...$$
+    s = re.sub(r"\\\[([\s\S]*?)\\\]", r"$$\1$$", s)
+    s = re.sub(r"\\\(([\s\S]*?)\\\)", r"$\1$", s)
+
+    # 2. If already completely wrapped in $...$ or $$...$$, return as-is
+    if (s.startswith("$$") and s.endswith("$$")) or (s.startswith("$") and s.endswith("$") and s.count("$") == 2):
+        return s
+
+    has_latex = bool(_LATEX_COMMANDS_RE.search(s))
+    lower_words = {w.lower() for w in re.findall(r"\b[a-zA-Z]{2,}\b", s)}
+    has_prose = bool(lower_words.intersection(_COMMON_PROSE_WORDS))
+    has_math_chars = bool(re.search(r"[\^=]", s) and re.search(r"[0-9a-zA-Z]", s))
+
+    if "$" not in s:
+        # Pure math expression/option (e.g. 'x = -\frac{b}{2a}', 'b^2 - 4ac', '-5t^2 + 20t + 15 = 0')
+        if not has_prose and (has_latex or (has_math_chars and len(s) < 80)):
+            return f"${s}$"
+
+        # If it contains prose with embedded LaTeX commands:
+        if has_latex:
+            s = re.sub(
+                r"(?:[a-zA-Z]\s*=\s*)?-?\\(?:frac|sqrt|pm|mp|times|div|cdot|sum|prod|int|partial|alpha|beta|gamma|delta|theta|lambda|pi|sigma|phi|psi|omega|Delta|Omega|Theta|le|ge|leq|geq|neq|ne|approx|equiv|in|notin|subset|cup|cap|to|rightarrow|leftarrow|infty|vec|mathbf|text|left|right)\b(?:\{[^{}]*\}|\[[^\[\]]*\]|[a-zA-Z0-9_\^]+|\s*[\+\-\*\/\=\>\<]\s*|\\[a-zA-Z]+)*",
+                lambda m: f"${m.group(0).strip()}$",
+                s,
+            )
+
+        # Embedded equations like '-5t^2 + 20t + 15 = 0' inside text:
+        s = re.sub(
+            r"(?:-?\b[a-zA-Z0-9_]+\^[0-9a-zA-Z]+|\b[a-zA-Z]\s*=\s*[\-0-9a-zA-Z\^]+)(?:[\s\+\-\*\/]+[a-zA-Z0-9_\^]+)*\s*=\s*[\-0-9a-zA-Z]+",
+            lambda m: f"${m.group(0).strip()}$",
+            s,
+        )
+
+    return s

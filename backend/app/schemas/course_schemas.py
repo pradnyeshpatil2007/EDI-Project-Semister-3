@@ -16,12 +16,16 @@ Design rules followed throughout this file:
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Annotated, Literal, Optional
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 # ======================================================================================
@@ -48,6 +52,7 @@ class NodeStatus(str, Enum):
 
 class SourceType(str, Enum):
     """Which tier of Agent 2's fallback cascade produced a ResourcePayload (Step 4.3)."""
+    USER_DOCUMENT = "user_document"
     TAVILY = "tavily"
     DUCKDUCKGO = "duckduckgo"
     NCERT_LOCAL = "ncert_local"
@@ -79,6 +84,15 @@ class QuestionType(str, Enum):
     """Assessment item types produced by Agent 4 (Step 4.7)."""
     MCQ = "mcq"
     SUBJECTIVE = "subjective"
+    MATCH = "match"
+    CASE_STUDY = "case_study"
+
+
+class QuizDifficulty(str, Enum):
+    """Difficulty levels for custom/retake assessments."""
+    BEGINNER = "beginner"
+    INTERMEDIATE = "intermediate"
+    ADVANCED = "advanced"
 
 
 class HintKind(str, Enum):
@@ -106,6 +120,39 @@ class AuditVerdict(str, Enum):
 #                injected into this same structure post-hoc by pce_calculator.py.
 # ======================================================================================
 
+class DocumentReference(BaseModel):
+    """Pinpoints the specific document source sections backing a CourseNode."""
+    file_id: str = Field(..., description="Unique ID of the uploaded document")
+    file_name: str = Field(..., description="Original filename (e.g. 'Chapter4_LogicGates.pdf')")
+    file_type: str = Field(..., description="File extension / MIME: pdf, pptx, docx, txt, md")
+    page_start: Optional[int] = Field(None, description="Start page (1-indexed) if PDF/DOCX")
+    page_end: Optional[int] = Field(None, description="End page (1-indexed) if PDF/DOCX")
+    slide_numbers: Optional[list[int]] = Field(None, description="Slide indices (1-indexed) if PPTX")
+    section_titles: list[str] = Field(default_factory=list, description="Extracted heading/topic titles relevant to this node")
+    chunk_ids: list[str] = Field(default_factory=list, description="IDs of pre-stored text chunks on disk")
+
+
+class DocumentSection(BaseModel):
+    """An atomic structural slice of an uploaded document (page range, slide, or heading chunk)."""
+    section_id: str
+    file_id: str
+    file_name: str
+    title: str
+    page_start: Optional[int] = None
+    page_end: Optional[int] = None
+    slide_numbers: Optional[list[int]] = None
+    snippet: str = ""
+    char_count: int = 0
+
+
+class DocumentManifest(BaseModel):
+    """High-level structural outline of all uploaded materials provided to Agent 1 and Agent 2."""
+    files: list[dict] = Field(default_factory=list)
+    sections: list[DocumentSection] = Field(default_factory=list)
+    detected_topic: Optional[str] = Field(None, description="Automatically inferred overarching topic if not provided by user")
+    total_chunks: int = 0
+
+
 class CourseNode(BaseModel):
     """
     A single atomic topic node in the prerequisite DAG.
@@ -129,8 +176,13 @@ class CourseNode(BaseModel):
     injection_depth: int = Field(
         default=0, ge=0, le=2, description="Remediation sub-graph depth counter, capped per Step 4.8"
     )
+    is_orientation: bool = Field(default=False, description="True if this is Chapter 0 Course Orientation")
+    requires_quiz: bool = Field(default=True, description="False if node does not require assessment (e.g. orientation)")
     lesson_content_id: Optional[UUID] = Field(default=None, description="Set once Agent 3 generates LessonContent")
     quiz_id: Optional[UUID] = Field(default=None, description="Set once Agent 4 generates a QuizPackage")
+    document_reference: Optional[DocumentReference] = Field(
+        default=None, description="Underlying user study material reference backing this node"
+    )
 
 
 class PCEScore(BaseModel):
@@ -155,11 +207,13 @@ class CourseGraph(BaseModel):
     Outputs: nodes (mutated in place as the course progresses through Steps 4.2-4.10).
     """
     course_id: UUID = Field(default_factory=uuid4)
+    title: Optional[str] = Field(default=None, description="Short user-defined course title for display")
     topic: str
     grade_level: str = Field(..., description="e.g. '10th-grade computer engineering enthusiast'")
-    time_budget_minutes: int = Field(..., gt=0)
+    time_budget_minutes: int = Field(default=45, ge=0)
+    is_infinite_budget: bool = Field(default=False, description="True if student chose unconstrained comprehensive time")
     nodes: list[CourseNode] = Field(default_factory=list)
-    created_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=_utc_now)
 
     @model_validator(mode="after")
     def _no_duplicate_titles(self) -> "CourseGraph":
@@ -185,6 +239,7 @@ class UserProfile(BaseModel):
     Read by Agent 1 (to calibrate DAG depth/pacing) and Agent 3 (to pick analogies).
     """
     user_id: UUID = Field(default_factory=uuid4)
+    full_name: Optional[str] = Field(default="Learner", description="User display name or alias")
     academic_status_and_age: str = Field(..., description="e.g. '10th-grade computer engineering enthusiast'")
     interests_and_analogies: list[str] = Field(
         default_factory=list, description="e.g. ['gaming mechanics', 'sports tactics', 'code snippets']"
@@ -203,7 +258,7 @@ class TelemetryEvent(BaseModel):
         "reading_duration", "depth_slider_change", "highlight_rephrase", "ahdp_hint_response"
     ]
     value: float | str = Field(..., description="Seconds for reading_duration, DepthLevel for slider, etc.")
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    timestamp: datetime = Field(default_factory=_utc_now)
 
 
 class CognitiveProfile(BaseModel):
@@ -222,7 +277,11 @@ class CognitiveProfile(BaseModel):
     hint_dependency_score: float = Field(
         default=0.0, ge=0.0, le=1.0, description="AHDP-derived score: real-hint reliance vs decoy immunity"
     )
-    updated_at: datetime = Field(default_factory=datetime.utcnow)
+    recent_confusion_points: list[str] = Field(
+        default_factory=list,
+        description="Recent doubts, questions, or highlighted confusion points asked by the student",
+    )
+    updated_at: datetime = Field(default_factory=_utc_now)
 
 
 # ======================================================================================
@@ -248,7 +307,7 @@ class ResourcePayload(BaseModel):
     source_url: Optional[str] = Field(default=None, description="None for local NCERT corpus hits")
     raw_text: str = Field(..., description="Unprocessed transcript/article text before Agent 3 rewrites it")
     health: ResourceHealth = ResourceHealth.OK
-    fetched_at: datetime = Field(default_factory=datetime.utcnow)
+    fetched_at: datetime = Field(default_factory=_utc_now)
 
 
 class SSRFCheckResult(BaseModel):
@@ -285,6 +344,67 @@ class VisualSpec(BaseModel):
     is_sanitized: bool = Field(default=False, description="True only after passing DOMPurify/schema validation")
 
 
+class TestQuestionReview(BaseModel):
+    """Review detail for a single question within an assessment attempt."""
+    question_id: UUID
+    prompt: str
+    question_type: str = "mcq"  # "mcq" | "subjective" | "match" | "case_study"
+    user_answer: Optional[str] = None
+    correct_answer: Optional[str] = None
+    is_correct: bool = True
+    explanation: Optional[str] = None
+
+
+class AssessmentCard(BaseModel):
+    """
+    An interactive, persistent assessment card stored in the lesson reader.
+    Captures the test parameters, student performance, question review,
+    and LLM-generated concept re-explanation so the student can revisit anytime.
+    """
+    card_id: UUID = Field(default_factory=uuid4)
+    quiz_id: UUID
+    node_id: UUID
+    difficulty: str = "intermediate"
+    score_percent: float
+    passed: bool
+    created_at: datetime = Field(default_factory=_utc_now)
+    total_questions: int = 0
+    incorrect_count: int = 0
+    concept_re_explanation: str = Field(..., description="Pedagogical LLM concept re-explanation and review")
+    questions_review: list[TestQuestionReview] = Field(default_factory=list)
+
+
+class VerifiedYouTubeVideo(BaseModel):
+    """
+    A content-verified, embeddable YouTube video matched strictly to a single CourseNode's concept.
+    """
+    video_id: str
+    title: str
+    channel_name: str
+    duration_seconds: int = 0
+    embed_url: str
+    watch_url: str
+    relevance_score: int = Field(default=0, ge=0, le=100)
+    verification_summary: str
+    key_concepts_covered: list[str] = Field(default_factory=list)
+    recommended_start_seconds: int = Field(default=0, ge=0)
+    verified_at: datetime = Field(default_factory=_utc_now)
+
+
+class YouTubeSearchRequest(BaseModel):
+    """Optional parameters when requesting a verified YouTube video for a node."""
+    force_refresh: bool = False
+
+
+class YouTubeSearchResponse(BaseModel):
+    """Result returned by the concept-scoped YouTube verification agent."""
+    found: bool
+    video: Optional[VerifiedYouTubeVideo] = None
+    message: str
+    candidates_checked: int = 0
+    queries_used: list[str] = Field(default_factory=list)
+
+
 class LessonContent(BaseModel):
     """
     The full personalized lesson for one CourseNode at a given depth level.
@@ -300,17 +420,27 @@ class LessonContent(BaseModel):
     source_resource_ids: list[UUID] = Field(
         default_factory=list, description="Traceability back to Section 4 ResourcePayloads used"
     )
-    generated_at: datetime = Field(default_factory=datetime.utcnow)
+    generated_at: datetime = Field(default_factory=_utc_now)
+    test_cards: list[AssessmentCard] = Field(
+        default_factory=list, description="Persistent interactive test history cards stored in this lesson"
+    )
+    youtube_video: Optional[VerifiedYouTubeVideo] = Field(
+        default=None, description="Verified YouTube video matched to this node's concept"
+    )
 
 
 class RephraseRequest(BaseModel):
     """
-    Fired when a user highlights confusing text mid-lesson (Step 4.6).
-    Triggers a targeted, alternative-analogy re-generation from Agent 3.
+    Fired when a user highlights confusing text or asks a doubt mid-lesson (Step 4.6).
+    Triggers a targeted, personalized re-explanation from Agent 3 within the same node.
     """
     node_id: UUID
     highlighted_text: str
-    requested_at: datetime = Field(default_factory=datetime.utcnow)
+    doubt_query: Optional[str] = Field(
+        default=None,
+        description="Optional student doubt or specific clarification prompt"
+    )
+    requested_at: datetime = Field(default_factory=_utc_now)
 
 
 # ======================================================================================
@@ -374,21 +504,52 @@ class SubjectiveQuestion(BaseModel):
     hints: list[HintTier] = Field(default_factory=list)
 
 
+class MatchPair(BaseModel):
+    """A pair of items to match (left term to right definition/value)."""
+    left: str
+    right: str
+
+
+class MatchQuestion(BaseModel):
+    """Match the following items (Column A to Column B)."""
+    question_id: UUID = Field(default_factory=uuid4)
+    prompt: str
+    pairs: list[MatchPair] = Field(..., min_length=2, max_length=6)
+
+
+class CaseStudyQuestion(BaseModel):
+    """Real-world scenario / case study requiring analytical critique and reasoning."""
+    question_id: UUID = Field(default_factory=uuid4)
+    scenario: str = Field(..., description="The real-world applied background/problem context")
+    prompt: str = Field(..., description="The specific question/challenge to address")
+    rubric_criteria: list[str] = Field(default_factory=list, description="Key grading rubrics for evaluating the answer")
+
+
 class QuizPackage(BaseModel):
     """The complete assessment gate for one CourseNode, delivered as a single unit."""
     quiz_id: UUID = Field(default_factory=uuid4)
     node_id: UUID
-    mcqs: list[MCQQuestion] = Field(..., min_length=3, max_length=3, description="Exactly 3 per blueprint spec")
-    subjective: SubjectiveQuestion
-    generated_at: datetime = Field(default_factory=datetime.utcnow)
+    mcqs: list[MCQQuestion] = Field(default_factory=list)
+    subjective: Optional[SubjectiveQuestion] = None
+    match_questions: list[MatchQuestion] = Field(default_factory=list)
+    case_studies: list[CaseStudyQuestion] = Field(default_factory=list)
+    difficulty: QuizDifficulty = QuizDifficulty.INTERMEDIATE
+    generated_at: datetime = Field(default_factory=_utc_now)
 
 
 class QuizSubmission(BaseModel):
     """Payload the frontend POSTs to routes_quiz.py when the student submits answers."""
     quiz_id: UUID
-    mcq_answers: dict[UUID, int] = Field(..., description="question_id -> selected option index")
-    subjective_answer_text: str
+    mcq_answers: dict[UUID, int] = Field(default_factory=dict, description="question_id -> selected option index")
+    subjective_answer_text: str = ""
+    subjective_image_base64: Optional[str] = Field(default=None, description="Optional base64-encoded image of student solution")
     hints_used: list[int] = Field(default_factory=list, description="tier ids the student revealed")
+    match_answers: dict[UUID, dict[str, str]] = Field(
+        default_factory=dict, description="question_id -> {left_item: selected_right_item}"
+    )
+    case_study_answers: dict[UUID, str] = Field(
+        default_factory=dict, description="question_id -> student analysis text"
+    )
 
 
 class QuizResult(BaseModel):
@@ -403,6 +564,18 @@ class QuizResult(BaseModel):
     passed: bool = Field(..., description="True iff score_percent >= 80.0")
     remediation_notes: Optional[str] = Field(default=None, description="Set on single-failure branch")
     resulting_node_status: NodeStatus
+    incorrect_topics: list[str] = Field(
+        default_factory=list, description="Specific concepts or questions answered incorrectly with feedback"
+    )
+    concept_re_explanation: Optional[str] = Field(
+        default=None, description="LLM-generated pedagogical re-explanation of the concepts tested and missed"
+    )
+    card_id: Optional[UUID] = Field(
+        default=None, description="Unique ID of the persisted interactive test card in the lesson"
+    )
+    assessment_card: Optional[AssessmentCard] = Field(
+        default=None, description="Full interactive test card representation"
+    )
 
 
 # ======================================================================================
@@ -485,6 +658,10 @@ class CourseGraphState(BaseModel):
     active_quiz: Optional[QuizPackage] = Field(default=None)
     last_quiz_result: Optional[QuizResult] = Field(default=None)
 
+    # Document-grounded curriculum fields
+    document_manifest: Optional[DocumentManifest] = Field(default=None)
+    uploaded_file_ids: list[str] = Field(default_factory=list)
+
 
 # ======================================================================================
 # SECTION 10 — API REQUEST/RESPONSE WRAPPERS
@@ -497,25 +674,50 @@ class CourseGraphState(BaseModel):
 #                expected_expression) to the client.
 # ======================================================================================
 
+class MaterialUploadResponse(BaseModel):
+    """Returned after successfully processing uploaded study materials."""
+    session_id: str
+    manifest: DocumentManifest
+    total_files: int
+    total_chunks: int
+
+
 class StartCourseRequest(BaseModel):
     """POST body for the onboarding endpoint (Step 4.1)."""
+    # Task 4: Optional client-generated course_id to allow real-time status polling during startCourse
+    course_id: Optional[UUID] = Field(default=None)
+    course_title: Optional[str] = Field(default=None, description="Short user-defined title for display")
     profile: UserProfile
+    topic: str = Field(default="", description="Target topic; if empty and document_manifest provided, auto-inferred")
+    time_budget_minutes: int = Field(default=45, ge=0)
+    is_infinite_budget: bool = Field(default=False, description="True if student requested unconstrained comprehensive time")
+    clarification_answers: Optional[dict[str, list[str] | str]] = Field(
+        default=None,
+        description="Optional map of question_id/text -> selected option or list of options from scope clarification flow"
+    )
+    uploaded_file_ids: list[str] = Field(default_factory=list)
+    document_manifest: Optional[DocumentManifest] = Field(default=None)
+
+
+class RenameCourseRequest(BaseModel):
+    """Payload to rename an existing course."""
+    title: str = Field(..., min_length=1, max_length=120)
+
+
+class CourseSummary(BaseModel):
+    """Summary of a saved course for sidebar and courses list."""
+    course_id: UUID
+    title: str
     topic: str
-    time_budget_minutes: int = Field(..., gt=0)
+    created_at: datetime
+    total_nodes: int
+    completed_nodes: int
+    grade_level: str
 
 
 class StartCourseResponse(BaseModel):
     """Response for a freshly-generated course, post CPM pruning + PCE bridging (Step 4.2)."""
     course_graph: CourseGraph
-
-
-class NodeContentResponse(BaseModel):
-    """
-    Response when a user opens an UNLOCKED node (Step 4.4-4.5). `lesson` has already
-    passed Agent 5 Mode A audit by the time it reaches this response.
-    """
-    lesson: LessonContent
-    audit: ContentAuditResult
 
 
 class PublicMCQQuestion(BaseModel):
@@ -525,10 +727,92 @@ class PublicMCQQuestion(BaseModel):
     options: list[str]
 
 
+class PublicMatchQuestion(BaseModel):
+    """Frontend-safe view of MatchQuestion with right-column items presented in shuffled order."""
+    question_id: UUID
+    prompt: str
+    left_items: list[str]
+    right_items: list[str]
+
+
+class PublicCaseStudyQuestion(BaseModel):
+    """Frontend-safe view of CaseStudyQuestion — rubric criteria omitted."""
+    question_id: UUID
+    scenario: str
+    prompt: str
+
+
 class PublicQuizPackage(BaseModel):
-    """Frontend-safe view of QuizPackage served by routes_quiz.py GET endpoint."""
+    """Frontend-safe view of QuizPackage served by routes_quiz.py endpoints."""
     quiz_id: UUID
     node_id: UUID
-    mcqs: list[PublicMCQQuestion]
-    subjective_prompt: str
+    mcqs: list[PublicMCQQuestion] = Field(default_factory=list)
+    subjective_prompt: Optional[str] = None
     hint_texts: list[str] = Field(default_factory=list)
+    match_questions: list[PublicMatchQuestion] = Field(default_factory=list)
+    case_studies: list[PublicCaseStudyQuestion] = Field(default_factory=list)
+    difficulty: QuizDifficulty = QuizDifficulty.INTERMEDIATE
+
+
+class NodeContentResponse(BaseModel):
+    """
+    Response when a user opens an UNLOCKED node (Step 4.4-4.5). `lesson` has already
+    passed Agent 5 Mode A audit by the time it reaches this response.
+    `quiz` provides the pre-generated assessment directly from storage if available.
+    """
+    lesson: LessonContent
+    audit: ContentAuditResult
+    quiz: Optional[PublicQuizPackage] = None
+
+
+class CustomQuizRequest(BaseModel):
+    """Payload to generate a tailored retake/practice quiz with selected difficulty, count, and types."""
+    difficulty: QuizDifficulty = QuizDifficulty.INTERMEDIATE
+    total_questions: int = Field(default=4, ge=2, le=10)
+    question_types: list[QuestionType] = Field(
+        default_factory=lambda: [QuestionType.MCQ, QuestionType.SUBJECTIVE]
+    )
+
+
+# ======================================================================================
+# SECTION 10 — SCOPE ASSESSMENT SCHEMAS (AGENT 1 PRE-FLIGHT)
+# ======================================================================================
+
+class TopicMismatchResult(BaseModel):
+    """Detailed diagnosis when uploaded study notes do not match the entered topic."""
+    is_mismatch: bool = False
+    user_topic: str = ""
+    material_topic: str = ""
+    explanation: str = ""
+    suggested_options: list[str] = Field(
+        default_factory=list,
+        description="Options to present to the user (e.g. study material topic, study user topic without notes, or re-upload)"
+    )
+
+
+class ScopeAssessmentQuestion(BaseModel):
+    """A targeted multiple-choice question to clarify an ambiguous topic."""
+    question_id: str
+    question_text: str
+    options: list[str]
+    is_multi_select: bool = Field(default=True, description="True if student can choose multiple focus areas")
+
+
+class ScopeAssessmentRequest(BaseModel):
+    """Request to assess whether a proposed topic is too broad or ambiguous."""
+    topic: str = Field(default="", description="Topic entered by user, or blank if inferring from uploaded notes")
+    profile: UserProfile
+    time_budget_minutes: int = Field(default=45, ge=0)
+    is_infinite_budget: bool = Field(default=False)
+    uploaded_file_ids: list[str] = Field(default_factory=list)
+    document_manifest: Optional[DocumentManifest] = Field(default=None)
+
+
+class ScopeAssessmentResponse(BaseModel):
+    """Response from Agent 1 indicating whether scope clarification or mismatch resolution is needed."""
+    needs_clarification: bool
+    reasoning: Optional[str] = None
+    questions: list[ScopeAssessmentQuestion] = Field(default_factory=list)
+    is_mismatch: bool = False
+    mismatch_details: Optional[TopicMismatchResult] = None
+    inferred_topic: Optional[str] = None

@@ -36,7 +36,8 @@ import re
 from collections import Counter
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from typing import Any
+from pydantic import BaseModel, Field, model_validator
 
 from app.core.config import get_settings
 from app.schemas.course_schemas import (
@@ -88,7 +89,7 @@ class _LLMAuditResponse(BaseModel):
     stays None and the human-review (FLAGGED) path is taken instead of a silent
     auto-correction.
     """
-    has_contradiction: bool
+    has_contradiction: bool = False
     corrections_made: list[str] = Field(
         default_factory=list,
         description="Human-readable notes on what was found, whether or not auto-corrected",
@@ -97,6 +98,21 @@ class _LLMAuditResponse(BaseModel):
         default=None,
         description="Full corrected lesson markdown, ONLY set if has_contradiction and confident enough to auto-fix",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_audit(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            cm = data.get("corrections_made")
+            if isinstance(cm, str):
+                data["corrections_made"] = [cm] if cm.strip() else []
+            elif cm is None:
+                data["corrections_made"] = []
+            elif isinstance(cm, (int, float, bool)):
+                data["corrections_made"] = []
+            if "has_contradiction" not in data or data["has_contradiction"] is None:
+                data["has_contradiction"] = False
+        return data
 
 
 # ----------------------------------------------------------------------------------
@@ -126,9 +142,14 @@ async def audit_content(lesson: LessonContent, sources: list[ResourcePayload]) -
     truncated_chunks = _truncate_by_similarity(lesson.markdown_body, usable_sources)
     similarity_score = _cosine_similarity(lesson.markdown_body, truncated_chunks)
 
-    llm_response = await _call_gemini_structured(
+    from app.core.llm_gateway import execute_structured_call
+
+    # Task 2.1: Route through centralized defensive LLM gateway with fallback routing
+    llm_response = await execute_structured_call(
+        agent_name="agent_fact_checker",
         prompt=_build_audit_prompt(lesson.markdown_body, truncated_chunks),
         response_schema=_LLMAuditResponse,
+        temperature=0.2,
     )
 
     if not llm_response.has_contradiction:
@@ -301,34 +322,3 @@ async def audit_math(request: MathVerificationRequest) -> MathVerificationResult
     return await verify_math(request)
 
 
-# ----------------------------------------------------------------------------------
-# Gemini call plumbing
-# ----------------------------------------------------------------------------------
-
-async def _call_gemini_structured(prompt: str, response_schema: type[BaseModel]) -> BaseModel:
-    """
-    Thin wrapper around langchain-google-genai's structured-output call. Duplicated
-    from the same helper in the other agent modules rather than imported —
-    consistent with the established pattern of each agent module owning its own
-    LLM call plumbing. Candidate for promotion to a shared app/core/llm_client.py
-    if this duplication becomes a maintenance burden across all five agents.
-    """
-    from langchain_google_genai import ChatGoogleGenerativeAI
-
-    settings = get_settings()
-    model = ChatGoogleGenerativeAI(
-        model=settings.gemini_model_name,
-        google_api_key=settings.gemini_api_key,
-        temperature=0.2,  # Low temperature: this is a fact-checking task, not a creative one
-    )
-    structured_model = model.with_structured_output(response_schema)
-
-    try:
-        result = await structured_model.ainvoke(prompt)
-    except Exception as exc:
-        raise RuntimeError(f"Gemini structured-output call failed: {exc}") from exc
-
-    if not isinstance(result, response_schema):
-        result = response_schema.model_validate(result)
-
-    return result

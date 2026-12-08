@@ -100,6 +100,13 @@ async def apply_quiz_result(state: CourseGraphState, result: QuizResult) -> Cour
         result.remediation_notes = None
         return state
 
+    # If the node was ALREADY completed previously (e.g. user is taking a practice / custom retake quiz),
+    # preserve COMPLETED status rather than demoting or locking the node.
+    if node.status == NodeStatus.COMPLETED:
+        result.resulting_node_status = NodeStatus.COMPLETED
+        result.remediation_notes = _build_remediation_notes(node, result)
+        return state
+
     is_first_failure = node.status != NodeStatus.REMEDIATION
 
     if is_first_failure:
@@ -161,11 +168,19 @@ def _build_remediation_notes(node: CourseNode, result: QuizResult) -> str:
     and always available even if the AI engine is degraded, since it's part of the
     core state-transition path rather than content generation.
     """
-    return (
+    settings = get_settings()
+    base = (
         f"Scored {result.score_percent:.0f}% on \"{node.title}\" "
-        f"(needs {get_settings().quiz_pass_threshold_percent:.0f}% to pass). "
-        "Review the flagged concepts before retrying."
+        f"(needs {settings.quiz_pass_threshold_percent:.0f}% to pass)."
     )
+    if result.incorrect_topics:
+        topics_str = "\n\n".join(result.incorrect_topics)
+        return (
+            f"{base}\n\n"
+            f"Topics and concepts requiring review:\n\n{topics_str}\n\n"
+            "Review the lesson above or use the Depth Slider / Rephrase tool for simpler re-explanations before retrying."
+        )
+    return f"{base} Review the flagged concepts before retrying."
 
 
 def _find_node(state: CourseGraphState, node_id: UUID) -> CourseNode:

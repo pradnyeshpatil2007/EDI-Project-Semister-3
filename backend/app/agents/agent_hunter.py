@@ -46,16 +46,32 @@ async def hunt_all_resources(graph: CourseGraph) -> dict[str, ResourcePayload]:
     the node simply ends up with fewer sources for Agent 3, not a hard failure.
     """
     tasks = []
+    payloads: dict[str, ResourcePayload] = {}
+
+    # Primary Harvest: Local uploaded study material chunks (ground truth)
+    from app.tools.document_extractor import get_document_chunks_content
+    for node in graph.nodes:
+        if node.document_reference and node.document_reference.chunk_ids:
+            doc_text = get_document_chunks_content(node.document_reference.chunk_ids)
+            if doc_text.strip():
+                doc_payload = ResourcePayload(
+                    node_id=node.node_id,
+                    source_type=SourceType.USER_DOCUMENT,
+                    source_url=f"user-material://{node.document_reference.file_name}",
+                    raw_text=doc_text,
+                    health=ResourceHealth.OK,
+                )
+                payloads[str(doc_payload.resource_id)] = doc_payload
+
     for node in graph.nodes:
         tasks.append(hunt_resource(query=node.title, node_id=node.node_id))
         tasks.append(_hunt_youtube_resource(query=node.title, node_id=node.node_id))
 
     if not tasks:
-        return {}
+        return payloads
 
     results = await asyncio.gather(*tasks, return_exceptions=True)
 
-    payloads: dict[str, ResourcePayload] = {}
     for result in results:
         if isinstance(result, BaseException):
             logger.warning("Resource hunt task raised unexpectedly: %s", result)
@@ -100,14 +116,20 @@ async def _find_youtube_video_id(query: str) -> str | None:
     total concurrent DuckDuckGo requests across both tools combined.
     """
     try:
-        from duckduckgo_search import DDGS
+        try:
+
+            from ddgs import DDGS
+
+        except ImportError:
+
+            from duckduckgo_search import DDGS
     except ImportError:
         logger.warning("duckduckgo-search not installed; cannot resolve YouTube video ids")
         return None
 
     def _search() -> list[dict]:
         with DDGS() as ddgs:
-            return list(ddgs.text(f"{query} site:youtube.com/watch", max_results=3))
+            return list(ddgs.text(f"{query[:200].strip()} site:youtube.com/watch", max_results=3))
 
     async with _duckduckgo_semaphore:
         try:

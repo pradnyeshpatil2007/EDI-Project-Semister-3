@@ -57,14 +57,13 @@ def main() -> None:
         expr_a = parse_expr(expr_a_raw, local_dict=local_symbols, transformations=transformations, evaluate=True)
         expr_b = parse_expr(expr_b_raw, local_dict=local_symbols, transformations=transformations, evaluate=True)
 
-        # Restrict to exactly the symbols declared in bindings — any other free
-        # symbol appearing in either expression is treated as an error rather than
-        # left unconstrained, since "equivalence" under an unbound variable isn't a
-        # meaningful yes/no answer for a quiz grader to act on.
-        unexpected = (expr_a.free_symbols | expr_b.free_symbols) - set(local_symbols.values())
-        if unexpected:
-            print(json.dumps({"error": f"Unbound symbols in expression: {sorted(str(s) for s in unexpected)}"}))
-            return
+        # Only restrict to bindings if explicit symbol bindings were provided by the caller;
+        # otherwise, symbols remain free algebraic variables for identity simplification.
+        if bindings:
+            unexpected = (expr_a.free_symbols | expr_b.free_symbols) - set(local_symbols.values())
+            if unexpected:
+                print(json.dumps({"error": f"Unbound symbols in expression: {sorted(str(s) for s in unexpected)}"}))
+                return
 
         substituted_a = expr_a.subs(bindings) if bindings else expr_a
         substituted_b = expr_b.subs(bindings) if bindings else expr_b

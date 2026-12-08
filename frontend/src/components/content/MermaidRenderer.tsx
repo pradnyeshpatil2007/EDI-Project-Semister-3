@@ -1,23 +1,3 @@
-// ====================================================================================
-// frontend/src/components/content/MermaidRenderer.tsx
-// ====================================================================================
-
-/**
- * frontend/src/components/content/MermaidRenderer.tsx
- *
- * Renders sanitized Mermaid syntax with securityLevel: 'strict'. This is a second,
- * client-side layer of defense on top of tools/sanitizer.py's server-side
- * _validate_mermaid_strict check — securityLevel is NEVER relaxed here even
- * though the backend already validated the diagram type/content, because a
- * client-side strict mode is what actually disables Mermaid's own internal
- * script-execution and unsafe-link-target behaviors at render time.
- *
- * A unique, stable id per instance is required by mermaid.render() — generated
- * via React's useId() (stable across re-renders of the same mounted instance,
- * unlike a Math.random()/counter approach) and sanitized to only the character
- * set Mermaid's own id parameter accepts (alphanumeric + hyphen).
- */
-
 "use client";
 
 import { useEffect, useId, useRef, useState } from "react";
@@ -29,24 +9,69 @@ interface MermaidRendererProps {
 
 let mermaidInitialized = false;
 
-/** mermaid.initialize() is a global, one-time call — calling it repeatedly on
- * every mount is wasteful and, per Mermaid's own docs, not guaranteed idempotent
- * across versions. Guarded by a module-level flag so it runs exactly once per
- * page load regardless of how many MermaidRenderer instances mount. */
 function ensureMermaidInitialized() {
   if (mermaidInitialized) return;
   mermaid.initialize({
     securityLevel: "strict",
     startOnLoad: false,
-    theme: "neutral",
+    theme: "dark",
+    themeVariables: {
+      darkMode: true,
+      background: "#080d1a",
+      primaryColor: "#312e81",
+      primaryTextColor: "#e0e7ff",
+      primaryBorderColor: "#6366f1",
+      lineColor: "#818cf8",
+      secondaryColor: "#1e1b4b",
+      tertiaryColor: "#0f172a",
+      fontSize: "13px",
+      fontFamily: "ui-sans-serif, system-ui, sans-serif",
+    },
   });
   mermaidInitialized = true;
 }
 
+function sanitizeMermaid(raw: string): string {
+  if (!raw) return "";
+  let sanitized = raw.trim();
+  // Strip code block fences if accidentally passed
+  if (sanitized.startsWith("```")) {
+    const lines = sanitized.split("\n");
+    if (lines[0].startsWith("```")) lines.shift();
+    if (lines.length > 0 && lines[lines.length - 1].trim() === "```") lines.pop();
+    sanitized = lines.join("\n").trim();
+  }
+  // 1. Sanitize subgraphs with parentheses: e.g. "subgraph Clock Cycle ($T$)" -> 'subgraph Clock_Cycle ["Clock Cycle (T)"]'
+  sanitized = sanitized.replace(/subgraph\s+([^\n\[]+?)\s*\(([^)]+)\)/g, (_m, title, paren) => {
+    const cleanId = (title + "_" + paren).replace(/[^a-zA-Z0-9_]/g, "_");
+    const label = `${title.trim()} (${paren.replace(/\$/g, "").trim()})`;
+    return `subgraph ${cleanId} ["${label}"]`;
+  });
+  // 2. Fix edge labels with spaces/quotes/parens inside pipes: e.g. -->| "Label (X)" | -> -->|Label X|
+  sanitized = sanitized.replace(/\|\s*"?([^"\n|]+?)"?\s*\|/g, (_m, lbl) => {
+    const clean = lbl.replace(/[()]/g, "").replace(/\s+/g, " ").trim();
+    return `|${clean}|`;
+  });
+  // 3. Automatically quote unquoted node labels with special characters (parentheses, equals, math)
+  sanitized = sanitized.replace(/(\b[a-zA-Z0-9_-]+)\[([^"\]\n]*[\(\)=][^"\]\n]*)\]/g, '$1["$2"]');
+  return sanitized;
+}
+
+function cleanupMermaidScratchDom(ids: string[]) {
+  if (typeof document === "undefined") return;
+  for (const id of ids) {
+    document.getElementById(id)?.remove();
+    document.getElementById(`d${id}`)?.remove();
+  }
+  // Sweep any stray mermaid error containers appended directly to document.body
+  document.body
+    .querySelectorAll(':scope > div[id^="dmmd-"], :scope > svg[id^="mmd-"]')
+    .forEach((el) => el.remove());
+}
+
 export default function MermaidRenderer({ code }: MermaidRendererProps) {
-  const containerRef = useRef<HTMLDivElement>(null);
   const rawId = useId();
-  const diagramId = `mermaid-${rawId.replace(/[^a-zA-Z0-9-]/g, "")}`;
+  const [svgHtml, setSvgHtml] = useState<string | null>(null);
   const [renderError, setRenderError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -56,18 +81,33 @@ export default function MermaidRenderer({ code }: MermaidRendererProps) {
 
     async function renderDiagram() {
       setRenderError(null);
+      const cleanId = rawId.replace(/[^a-zA-Z0-9-]/g, "") || "diag";
+      const renderId = `mmd-${cleanId}-${Math.random().toString(36).substring(2, 9)}`;
+      const retryId = `${renderId}-r`;
+      const cleanCode = sanitizeMermaid(code);
+
       try {
-        // mermaid.render validates + throws on genuinely malformed syntax rather
-        // than silently producing broken markup — caught below rather than
-        // letting it bubble up and crash the surrounding LessonViewer.
-        const { svg } = await mermaid.render(diagramId, code);
-        if (!cancelled && containerRef.current) {
-          containerRef.current.innerHTML = svg;
-        }
-      } catch (err) {
+        await mermaid.parse(cleanCode);
+        const { svg } = await mermaid.render(renderId, cleanCode);
         if (!cancelled) {
-          setRenderError(err instanceof Error ? err.message : "Failed to render diagram");
+          setSvgHtml(svg);
         }
+      } catch {
+        // Fallback retry with raw code if custom sanitization was too aggressive
+        try {
+          const fallbackCode = code.replace(/^```[a-z]*\n?/i, "").replace(/\n?```$/i, "").trim();
+          await mermaid.parse(fallbackCode);
+          const { svg } = await mermaid.render(retryId, fallbackCode);
+          if (!cancelled) {
+            setSvgHtml(svg);
+          }
+        } catch (err2) {
+          if (!cancelled) {
+            setRenderError(err2 instanceof Error ? err2.message : "Failed to render diagram");
+          }
+        }
+      } finally {
+        cleanupMermaidScratchDom([renderId, retryId]);
       }
     }
 
@@ -76,18 +116,33 @@ export default function MermaidRenderer({ code }: MermaidRendererProps) {
     return () => {
       cancelled = true;
     };
-  }, [code, diagramId]);
+  }, [code, rawId]);
 
   if (renderError) {
     return (
-      <div
-        role="alert"
-        className="my-4 rounded border border-red-300 bg-red-50 p-3 text-sm text-red-700"
-      >
-        Couldn&apos;t render this diagram.
+      <div className="my-3 rounded-xl border border-slate-800/80 bg-slate-950/70 p-4 font-mono text-xs text-slate-300 overflow-x-auto">
+        <div className="text-[10px] uppercase font-bold text-indigo-400 mb-2 flex items-center gap-1.5">
+          <span>📊</span> Process Diagram
+        </div>
+        <pre className="whitespace-pre-wrap leading-relaxed text-slate-400">{code}</pre>
       </div>
     );
   }
 
-  return <div ref={containerRef} role="img" aria-label="Diagram" className="my-4 overflow-x-auto" />;
+  if (!svgHtml) {
+    return (
+      <div className="my-4 flex items-center justify-center p-6 text-slate-500 text-xs animate-pulse">
+        <span>Rendering diagram…</span>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      role="img"
+      aria-label="Diagram"
+      className="my-4 overflow-x-auto flex justify-center [&_svg]:max-w-full [&_svg]:h-auto"
+      dangerouslySetInnerHTML={{ __html: svgHtml }}
+    />
+  );
 }

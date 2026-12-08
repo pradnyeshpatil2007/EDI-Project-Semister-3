@@ -7,84 +7,124 @@
  *
  * Renders a Plotly.js chart from a schema-validated JSON spec ({ data, layout,
  * config } — see tools/sanitizer.py's PLOTLY_ALLOWED_KEYS).
- *
- * IMPLEMENTATION NOTE ON "no backend round-trip" interactivity: rather than
- * hand-rolling a separate React <input type="range"> that recomputes plotData
- * client-side, this renders the Plotly figure directly and lets Plotly's OWN
- * native layout.sliders / layout.updatemenus mechanism handle drag interactions
- * internally. This isn't a shortcut — it's the mechanism sanitizer.py's
- * _validate_control_methods was actually built around: that function validates
- * every slider/updatemenu step's `method` against Plotly's own built-in control
- * vocabulary (restyle/relayout/animate/update/skip), which is meaningless unless
- * the spec is expected to use Plotly's native slider feature. Native Plotly
- * sliders update the chart via direct DOM/canvas manipulation inside the Plotly
- * library itself — genuinely local, real-time, and requiring no React state
- * loop or backend call, exactly matching "updates real-time graph
- * transformations" (Step 4.6) with no extra code needed here to achieve it.
+ * Uses client-only lightweight dynamic import of plotly-basic to avoid AST memory
+ * crashes on constrained-RAM environments.
  */
 
 "use client";
 
-import { useMemo, useState } from "react";
-import dynamic from "next/dynamic";
-import type { Data, Layout, Config } from "plotly.js";
-
-// react-plotly.js touches `window` at import time, which breaks Next.js's
-// server-side render pass. Loaded dynamically, client-only, exactly like every
-// other "use client" visual component in this lesson (MermaidRenderer included).
-const Plot = dynamic(() => import("react-plotly.js"), { ssr: false });
+import { useEffect, useMemo, useRef, useState } from "react";
 
 interface InteractivePlotProps {
   spec: string; // JSON string: { data, layout, config } — see tools/sanitizer.py PLOTLY_ALLOWED_KEYS
 }
 
 interface ParsedPlotlySpec {
-  data: Data[];
-  layout?: Partial<Layout>;
-  config?: Partial<Config>;
+  data: any[];
+  layout?: Record<string, any>;
+  config?: Record<string, any>;
 }
 
 export default function InteractivePlot({ spec }: InteractivePlotProps) {
-  const [parseError, setParseError] = useState<string | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [plotError, setPlotError] = useState<string | null>(null);
 
-  const parsed = useMemo<ParsedPlotlySpec | null>(() => {
+  const { parsed, parseError } = useMemo<{
+    parsed: ParsedPlotlySpec | null;
+    parseError: string | null;
+  }>(() => {
     try {
       const candidate = JSON.parse(spec);
       if (!candidate || typeof candidate !== "object" || !Array.isArray(candidate.data)) {
         throw new Error("Plot spec missing a valid 'data' array");
       }
-      return candidate as ParsedPlotlySpec;
+      return { parsed: candidate as ParsedPlotlySpec, parseError: null };
     } catch (err) {
-      setParseError(err instanceof Error ? err.message : "Invalid plot specification");
-      return null;
+      return {
+        parsed: null,
+        parseError: err instanceof Error ? err.message : "Invalid plot specification",
+      };
     }
   }, [spec]);
 
-  if (parseError || !parsed) {
+  useEffect(() => {
+    if (!containerRef.current || !parsed) return;
+
+    let isMounted = true;
+    let resizeListener: (() => void) | null = null;
+
+    async function initPlot() {
+      try {
+        // Dynamically load pre-compiled basic bundle client-side only
+        // @ts-ignore
+        const PlotlyModule = await import("plotly.js/dist/plotly-basic.min.js");
+        const Plotly = PlotlyModule.default || PlotlyModule;
+
+        if (!isMounted || !containerRef.current) return;
+
+        await Plotly.newPlot(
+          containerRef.current,
+          parsed.data,
+          {
+            autosize: true,
+            ...parsed.layout,
+          },
+          {
+            displaylogo: false,
+            ...parsed.config,
+          }
+        );
+
+        resizeListener = () => {
+          if (containerRef.current) {
+            Plotly.Plots.resize(containerRef.current);
+          }
+        };
+        window.addEventListener("resize", resizeListener);
+      } catch (err) {
+        if (isMounted) {
+          setPlotError(err instanceof Error ? err.message : "Failed to initialize plot");
+        }
+      }
+    }
+
+    initPlot();
+
+    return () => {
+      isMounted = false;
+      if (resizeListener) {
+        window.removeEventListener("resize", resizeListener);
+      }
+      if (containerRef.current) {
+        try {
+          // @ts-ignore
+          if (typeof window !== "undefined" && (window as any).Plotly) {
+            // @ts-ignore
+            (window as any).Plotly.purge(containerRef.current);
+          }
+        } catch {
+          // Ignore purge errors on unmount
+        }
+      }
+    };
+  }, [parsed]);
+
+  if (parseError || plotError || !parsed) {
     return (
-      <div role="alert" className="my-4 rounded border border-red-300 bg-red-50 p-3 text-sm text-red-700">
-        Couldn&apos;t render this chart.
+      <div
+        role="alert"
+        className="my-4 rounded-xl border border-rose-500/30 bg-rose-950/30 p-4 text-xs text-rose-300"
+      >
+        Couldn&apos;t render this interactive chart.
       </div>
     );
   }
 
   return (
     <div className="my-4 w-full">
-      <Plot
-        data={parsed.data}
-        layout={{
-          autosize: true,
-          ...parsed.layout,
-        }}
-        config={{
-          // displaylogo: false is a sane default for an embedded lesson chart
-          // (no Plotly branding link needed inline in course content); everything
-          // else defers to whatever config the sanitized spec provided.
-          displaylogo: false,
-          ...parsed.config,
-        }}
-        useResizeHandler
-        style={{ width: "100%", height: "400px" }}
+      <div
+        ref={containerRef}
+        style={{ width: "100%", minHeight: "400px" }}
       />
     </div>
   );

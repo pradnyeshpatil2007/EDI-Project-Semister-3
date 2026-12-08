@@ -5,26 +5,18 @@
 /**
  * frontend/src/components/content/LocalDepthSlider.tsx
  *
- * Three-position depth cursor: ELI5 / Standard / Advanced. Implemented as a
- * segmented control (radiogroup semantics) rather than a continuous <input
- * type="range">, since DepthLevel is a fixed 3-value enum, not a numeric scale —
- * a segmented control communicates "3 discrete choices" more accurately than a
- * slider thumb implies "infinite positions along a line."
- *
- * Fires onChange on every position change; per the file's original purpose
- * doc, the PARENT page is responsible for debouncing + calling the depth-change
- * API (agent_personalizer.regenerate_at_depth, via a route not yet wired up in
- * routes_course.py) — this component has no knowledge of network calls at all.
+ * Three-position depth cursor: ELI5 / Standard / Advanced.
+ * Modern dark segmented control matching the dark studio aesthetic.
  */
 
 "use client";
 
 import type { DepthLevel } from "@/types";
 
-const LEVELS: { value: DepthLevel; label: string }[] = [
-  { value: "eli5", label: "ELI5" },
-  { value: "standard", label: "Standard" },
-  { value: "advanced", label: "Advanced" },
+const LEVELS: { value: DepthLevel; label: string; desc: string }[] = [
+  { value: "eli5", label: "ELI5", desc: "Intuitive analogies" },
+  { value: "standard", label: "Standard", desc: "Rigorous & balanced" },
+  { value: "advanced", label: "Advanced", desc: "Formal & deep-dive" },
 ];
 
 interface LocalDepthSliderProps {
@@ -35,33 +27,41 @@ interface LocalDepthSliderProps {
 
 export default function LocalDepthSlider({ value, onChange, disabled = false }: LocalDepthSliderProps) {
   return (
-    <div
-      role="radiogroup"
-      aria-label="Explanation depth"
-      className="inline-flex rounded-lg border border-gray-300 bg-gray-50 p-1"
-    >
-      {LEVELS.map((level) => {
-        const isActive = level.value === value;
-        return (
-          <button
-            key={level.value}
-            type="button"
-            role="radio"
-            aria-checked={isActive}
-            disabled={disabled}
-            onClick={() => {
-              if (!disabled && !isActive) onChange(level.value);
-            }}
-            className={[
-              "rounded-md px-3 py-1.5 text-sm font-medium transition-colors",
-              isActive ? "bg-white text-gray-900 shadow-sm" : "text-gray-500 hover:text-gray-700",
-              disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer",
-            ].join(" ")}
-          >
-            {level.label}
-          </button>
-        );
-      })}
+    <div className="flex items-center gap-2">
+      <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+        Explanation Depth:
+      </span>
+      <div
+        role="radiogroup"
+        aria-label="Explanation depth"
+        className="inline-flex items-center rounded-xl border border-slate-800 bg-slate-950/80 p-1 shadow-inner"
+      >
+        {LEVELS.map((level) => {
+          const isActive = level.value === value;
+          return (
+            <button
+              key={level.value}
+              type="button"
+              role="radio"
+              aria-checked={isActive}
+              disabled={disabled}
+              title={level.desc}
+              onClick={() => {
+                if (!disabled && !isActive) onChange(level.value);
+              }}
+              className={[
+                "rounded-lg px-3 py-1.5 text-xs font-semibold transition-all duration-150",
+                isActive
+                  ? "bg-indigo-600 text-white shadow-[0_0_12px_rgba(99,102,241,0.4)]"
+                  : "text-slate-400 hover:text-slate-200 hover:bg-slate-900/60",
+                disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer",
+              ].join(" ")}
+            >
+              {level.label}
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 }

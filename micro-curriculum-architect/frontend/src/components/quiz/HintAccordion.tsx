@@ -1,1 +1,0 @@
-// Progressive hint reveal UI
